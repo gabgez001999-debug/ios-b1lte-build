@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v9.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v10.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -218,6 +218,13 @@ static void b2l_image_note(const char *kind, NSString *name, id extra, UIImage *
 {
     if (!name) return;
     BOOL watched = b2l_image_watched(name);
+    if (!watched && [extra isKindOfClass:[NSString class]]) {
+        NSString *bn = (NSString *)extra;
+        watched = [bn rangeOfString:@"Module" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                  [bn rangeOfString:@"ControlCenter" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                  [bn rangeOfString:@"CCUI" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                  [bn rangeOfString:@"Power" options:NSCaseInsensitiveSearch].location != NSNotFound;
+    }
     if (img && !watched) return;
     @synchronized ([UIImage class]) {
         if (!b2l_image_seen) b2l_image_seen = [NSMutableSet set];
@@ -361,6 +368,49 @@ static UIImage *bun2_hook(id self, SEL cmd, NSString *name, NSBundle *bundle, id
     b2l_image_note("imageNamed:inBundle:config", name, bundle.bundlePath.lastPathComponent, r);
     return r;
 }
+static id (*pkg_was)(id, SEL, NSURL *, NSString *, id, NSError **);
+static id pkg_hook(id self, SEL cmd, NSURL *url, NSString *type, id options, NSError **err)
+{
+    id r = pkg_was(self, cmd, url, type, options, err);
+    @synchronized ([UIImage class]) {
+        static NSMutableSet *seen;
+        if (!seen) seen = [NSMutableSet set];
+        NSString *k = url.path ?: @"";
+        if (![seen containsObject:k] && seen.count < 200) {
+            [seen addObject:k];
+            b2l_log([NSString stringWithFormat:@"capackage %@ -> %@", k, r ? @"ok" : @"NIL"]);
+        }
+    }
+    return r;
+}
+static void (*pkgview_was)(id, SEL, id);
+static void pkgview_hook(id self, SEL cmd, id desc)
+{
+    static unsigned n;
+    if (n < 120) {
+        n++;
+        NSString *d = [desc description];
+        if (d.length > 240) d = [d substringToIndex:240];
+        b2l_log([NSString stringWithFormat:@"capackageview %@ %@", NSStringFromClass([self class]), d]);
+    }
+    pkgview_was(self, cmd, desc);
+}
+static void hook_package_lookups(void)
+{
+    static BOOL done;
+    if (done) return;
+    Class cap = objc_getClass("CAPackage");
+    if (cap) {
+        Method m = class_getClassMethod(cap, NSSelectorFromString(@"packageWithContentsOfURL:type:options:error:"));
+        if (m) { pkg_was = (id (*)(id, SEL, NSURL *, NSString *, id, NSError **))method_setImplementation(m, (IMP)pkg_hook); done = YES; }
+    }
+    Class pv = objc_getClass("CCUICAPackageView");
+    if (pv) {
+        Method m = class_getInstanceMethod(pv, NSSelectorFromString(@"setPackageDescription:"));
+        if (m) pkgview_was = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)pkgview_hook);
+    }
+    if (done) b2l_log(@"capackage lookups hooked");
+}
 static void hook_image_lookups(void)
 {
     static BOOL done;
@@ -381,11 +431,12 @@ static void image_added(const struct mach_header *mh, intptr_t slide)
 {
     (void)mh; (void)slide;
     hook_module_caps();
+    hook_package_lookups();
 }
 
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
-    b2l_log(@"b2l-springboard-v9 loaded");
+    b2l_log(@"b2l-springboard-v10 loaded");
     hook_image_lookups();
     hook_module_caps();
     _dyld_register_func_for_add_image(image_added);
