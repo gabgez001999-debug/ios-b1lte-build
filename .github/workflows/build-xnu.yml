@@ -68,7 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 project/scripts/build-springboard-dylib.py --output project/xnu/bsd/kern/b2l_springboard_payload.h
-          grep -q 'b2l-springboard-v8' project/xnu/bsd/kern/b2l_springboard_payload.h
+          grep -q 'b2l-springboard-v9' project/xnu/bsd/kern/b2l_springboard_payload.h
 
       - name: Run focused B2L input regression tests
         run: |
