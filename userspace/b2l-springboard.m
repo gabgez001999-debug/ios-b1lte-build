@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v11.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v12.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -235,17 +235,6 @@ static void b2l_image_note(const char *kind, NSString *name, id extra, UIImage *
     }
     b2l_log([NSString stringWithFormat:@"image %s %@ %@ -> %@", kind, name, extra ? [extra description] : @"", img ? [NSString stringWithFormat:@"%.0fx%.0f scale %.0f", img.size.width, img.size.height, img.scale] : @"NIL"]);
 }
-static BOOL b2l_is_cpu_glyph_name(NSString *name)
-{
-    if (!name) return NO;
-    NSString *key = name.lowercaseString;
-    return [key containsString:@"airplane"] ||
-           [key containsString:@"silent"] || [key containsString:@"mute"] ||
-           [key containsString:@"speaker.slash"] || [key containsString:@"bell.slash"] ||
-           [key containsString:@"rotation"] || [key containsString:@"orientation"] ||
-           [key containsString:@"rotate"] || [key containsString:@"battery"];
-}
-
 /* B1L-0375: rasterize a small set of broken Control Center / Settings glyphs
  * with CoreGraphics in SpringBoard. This bypasses RenderBox's SDF path for
  * these named assets; the returned alpha mask remains template-tinted by UIKit. */
@@ -318,26 +307,26 @@ static UIImage *b2l_cpu_glyph(NSString *name)
 
 static UIImage *b2l_repair_named_glyph(NSString *name, UIImage *original)
 {
-    /* Preserve Apple's exact glyph, including battery fill/state, but turn its
-     * vector/SDF-backed UIImage into a CPU-rendered bitmap before SpringBoard
-     * hands it to the live icon/Control Center composition path. */
-    if (!b2l_is_cpu_glyph_name(name))
-        return original;
-
-    if (original && original.size.width > 0 && original.size.height > 0) {
+    if (original && original.images.count == 0 && original.size.width > 0 && original.size.height > 0 &&
+        original.size.width <= 160.0 && original.size.height <= 160.0) {
         CGFloat scale = original.scale > 0 ? original.scale : 3.0;
         UIGraphicsBeginImageContextWithOptions(original.size, NO, scale);
         [original drawInRect:(CGRect){ CGPointZero, original.size }];
         UIImage *raster = UIGraphicsGetImageFromCurrentImageContext();
         UIGraphicsEndImageContext();
-        if (raster)
-            return [raster imageWithRenderingMode:original.renderingMode];
+        if (raster) {
+            UIImage *out = [raster imageWithRenderingMode:original.renderingMode];
+            if (original.flipsForRightToLeftLayoutDirection)
+                out = [out imageFlippedForRightToLeftLayoutDirection];
+            return out;
+        }
     }
-
-    /* Only synthesize a generic shape when the original asset is actually
-     * absent. This is a last-resort placeholder, not a replacement for a
-     * valid Apple glyph. */
-    return b2l_cpu_glyph(name);
+    if (!original && name) {
+        NSString *key = name.lowercaseString;
+        if ([key containsString:@"airplane"] || [key containsString:@"mute"] || [key containsString:@"rotation"])
+            return b2l_cpu_glyph(name);
+    }
+    return original;
 }
 
 static UIImage *(*sys1_was)(id, SEL, NSString *);
@@ -385,38 +374,58 @@ static id pkg_hook(id self, SEL cmd, NSURL *url, NSString *type, id options, NSE
 }
 static void (*pkgview_was)(id, SEL, id);
 static const void *b2l_overlay_key = &b2l_overlay_key;
+static const void *b2l_mask_key = &b2l_mask_key;
+static void b2l_pkg_refresh(UIView *v)
+{
+    UIImageView *iv = objc_getAssociatedObject(v, b2l_overlay_key);
+    CALayer *mask = objc_getAssociatedObject(v, b2l_mask_key);
+    if (!iv || !mask) return;
+    UIView *sup = v.superview;
+    if (!sup || !v.window) { iv.hidden = YES; return; }
+    if (iv.superview != sup) [sup insertSubview:iv aboveSubview:v];
+    else if (sup.subviews.lastObject != iv && [sup.subviews indexOfObject:iv] < [sup.subviews indexOfObject:v])
+        [sup insertSubview:iv aboveSubview:v];
+    iv.frame = v.frame;
+    iv.hidden = v.hidden;
+    iv.alpha = 1.0;
+    CGSize sz = v.bounds.size;
+    if (sz.width < 1 || sz.height < 1) return;
+    v.layer.mask = nil;
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 3.0);
+    CGContextRef c = UIGraphicsGetCurrentContext();
+    if (c) [v.layer renderInContext:c];
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    v.layer.mask = mask;
+    if (img) iv.image = img;
+}
 static void pkgview_hook(id self, SEL cmd, id desc)
 {
     pkgview_was(self, cmd, desc);
-    NSString *pn = nil;
-    if ([desc respondsToSelector:NSSelectorFromString(@"packageName")])
-        pn = [desc valueForKey:@"packageName"];
+    if (![self isKindOfClass:[UIView class]]) return;
+    UIView *v = (UIView *)self;
+    NSString *d = [desc description];
     static unsigned n;
     if (n < 120) {
         n++;
-        NSString *d = [desc description];
-        if (d.length > 240) d = [d substringToIndex:240];
-        b2l_log([NSString stringWithFormat:@"capackageview %@ %@", NSStringFromClass([self class]), d]);
+        b2l_log([NSString stringWithFormat:@"capackageview %@ %@", NSStringFromClass([self class]), d.length > 240 ? [d substringToIndex:240] : d]);
     }
-    NSString *glyph = nil;
-    if ([pn isEqualToString:@"OrientationLock.ca"]) glyph = @"rotation";
-    else if ([pn isEqualToString:@"Mute.ca"]) glyph = @"mute";
-    if (!glyph || ![self isKindOfClass:[UIView class]]) return;
-    UIView *v = (UIView *)self;
-    UIImageView *iv = objc_getAssociatedObject(v, b2l_overlay_key);
-    if (!iv) {
-        iv = [[UIImageView alloc] initWithFrame:v.bounds];
-        iv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        iv.contentMode = UIViewContentModeScaleAspectFit;
-        iv.tintColor = [UIColor whiteColor];
-        iv.userInteractionEnabled = NO;
-        iv.image = b2l_cpu_glyph(glyph);
-        [v addSubview:iv];
-        objc_setAssociatedObject(v, b2l_overlay_key, iv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        b2l_log([NSString stringWithFormat:@"cpu overlay for %@", pn]);
-    }
-    for (CALayer *l in [v.layer.sublayers copy]) if (l != iv.layer) l.hidden = YES;
-    [v bringSubviewToFront:iv];
+    if (objc_getAssociatedObject(v, b2l_overlay_key)) { b2l_pkg_refresh(v); return; }
+    UIImageView *iv = [[UIImageView alloc] initWithFrame:v.frame];
+    iv.userInteractionEnabled = NO;
+    iv.contentMode = UIViewContentModeScaleToFill;
+    CALayer *mask = [CALayer layer];
+    objc_setAssociatedObject(v, b2l_overlay_key, iv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(v, b2l_mask_key, mask, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    v.layer.mask = mask;
+    __weak UIView *wv = v;
+    [NSTimer scheduledTimerWithTimeInterval:0.4 repeats:YES block:^(NSTimer *t) {
+        UIView *sv = wv;
+        if (!sv) { [t invalidate]; return; }
+        b2l_pkg_refresh(sv);
+    }];
+    dispatch_async(dispatch_get_main_queue(), ^{ UIView *sv = wv; if (sv) b2l_pkg_refresh(sv); });
+    b2l_log([NSString stringWithFormat:@"cpu package overlay %@", d.length > 120 ? [d substringToIndex:120] : d]);
 }
 static void hook_package_lookups(void)
 {
@@ -468,7 +477,7 @@ static void image_added(const struct mach_header *mh, intptr_t slide)
 
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
-    b2l_log(@"b2l-springboard-v11 loaded");
+    b2l_log(@"b2l-springboard-v12 loaded");
     hook_image_lookups();
     hook_module_caps();
     _dyld_register_func_for_add_image(image_added);
