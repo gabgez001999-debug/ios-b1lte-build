@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v10.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v11.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -384,8 +384,13 @@ static id pkg_hook(id self, SEL cmd, NSURL *url, NSString *type, id options, NSE
     return r;
 }
 static void (*pkgview_was)(id, SEL, id);
+static const void *b2l_overlay_key = &b2l_overlay_key;
 static void pkgview_hook(id self, SEL cmd, id desc)
 {
+    pkgview_was(self, cmd, desc);
+    NSString *pn = nil;
+    if ([desc respondsToSelector:NSSelectorFromString(@"packageName")])
+        pn = [desc valueForKey:@"packageName"];
     static unsigned n;
     if (n < 120) {
         n++;
@@ -393,7 +398,25 @@ static void pkgview_hook(id self, SEL cmd, id desc)
         if (d.length > 240) d = [d substringToIndex:240];
         b2l_log([NSString stringWithFormat:@"capackageview %@ %@", NSStringFromClass([self class]), d]);
     }
-    pkgview_was(self, cmd, desc);
+    NSString *glyph = nil;
+    if ([pn isEqualToString:@"OrientationLock.ca"]) glyph = @"rotation";
+    else if ([pn isEqualToString:@"Mute.ca"]) glyph = @"mute";
+    if (!glyph || ![self isKindOfClass:[UIView class]]) return;
+    UIView *v = (UIView *)self;
+    UIImageView *iv = objc_getAssociatedObject(v, b2l_overlay_key);
+    if (!iv) {
+        iv = [[UIImageView alloc] initWithFrame:v.bounds];
+        iv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        iv.tintColor = [UIColor whiteColor];
+        iv.userInteractionEnabled = NO;
+        iv.image = b2l_cpu_glyph(glyph);
+        [v addSubview:iv];
+        objc_setAssociatedObject(v, b2l_overlay_key, iv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        b2l_log([NSString stringWithFormat:@"cpu overlay for %@", pn]);
+    }
+    for (CALayer *l in [v.layer.sublayers copy]) if (l != iv.layer) l.hidden = YES;
+    [v bringSubviewToFront:iv];
 }
 static void hook_package_lookups(void)
 {
@@ -411,6 +434,13 @@ static void hook_package_lookups(void)
     }
     if (done) b2l_log(@"capackage lookups hooked");
 }
+static UIImage *(*bun0_was)(id, SEL, NSString *, NSBundle *);
+static UIImage *bun0_hook(id self, SEL cmd, NSString *name, NSBundle *bundle)
+{
+    UIImage *r = b2l_repair_named_glyph(name, bun0_was(self, cmd, name, bundle));
+    b2l_image_note("imageNamed:inBundle:plain", name, bundle.bundlePath.lastPathComponent, r);
+    return r;
+}
 static void hook_image_lookups(void)
 {
     static BOOL done;
@@ -421,6 +451,8 @@ static void hook_image_lookups(void)
     if (m) sys1_was = (UIImage *(*)(id, SEL, NSString *))method_setImplementation(m, (IMP)sys1_hook);
     m = class_getInstanceMethod(meta, NSSelectorFromString(@"systemImageNamed:withConfiguration:"));
     if (m) sys2_was = (UIImage *(*)(id, SEL, NSString *, id))method_setImplementation(m, (IMP)sys2_hook);
+    m = class_getInstanceMethod(meta, NSSelectorFromString(@"imageNamed:inBundle:"));
+    if (m) bun0_was = (UIImage *(*)(id, SEL, NSString *, NSBundle *))method_setImplementation(m, (IMP)bun0_hook);
     m = class_getInstanceMethod(meta, NSSelectorFromString(@"imageNamed:inBundle:compatibleWithTraitCollection:"));
     if (m) bun1_was = (UIImage *(*)(id, SEL, NSString *, NSBundle *, id))method_setImplementation(m, (IMP)bun1_hook);
     m = class_getInstanceMethod(meta, NSSelectorFromString(@"imageNamed:inBundle:withConfiguration:"));
@@ -436,7 +468,7 @@ static void image_added(const struct mach_header *mh, intptr_t slide)
 
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
-    b2l_log(@"b2l-springboard-v10 loaded");
+    b2l_log(@"b2l-springboard-v11 loaded");
     hook_image_lookups();
     hook_module_caps();
     _dyld_register_func_for_add_image(image_added);
