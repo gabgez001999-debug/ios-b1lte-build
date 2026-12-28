@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory(prefix='b2l-sb-') as td:
   print('wallpaper: none (the generated picture stays)')
  lib=Path(td)/'b2l-springboard-v12.dylib'
  subprocess.run(['xcrun','--sdk','iphoneos','clang','-target','arm64e-apple-ios26.0','-isysroot',sdk,'-Os','-fobjc-arc','-Wall','-Wextra','-Werror','-Wno-deprecated-declarations',
-  '-dynamiclib','-install_name','/usr/local/lib/b2l-springboard-v12.dylib','-framework','Foundation','-framework','UIKit','-framework','CoreGraphics',str(r/'userspace/b2l-springboard.m'),'-o',str(lib)]+wallargs,check=True)
+  '-dynamiclib','-install_name','/usr/local/lib/b2l-springboard-v12.dylib','-framework','Foundation','-framework','UIKit','-framework','CoreGraphics','-framework','QuartzCore',str(r/'userspace/b2l-springboard.m'),'-o',str(lib)]+wallargs,check=True)
  subprocess.run(['/usr/bin/codesign','--force','--sign','-','--identifier','dev.b2l.springboard',str(lib)],check=True)
  subprocess.run(['/usr/bin/codesign','--verify',str(lib)],check=True)
  data=lib.read_bytes()
