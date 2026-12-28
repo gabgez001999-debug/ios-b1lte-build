@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v12.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v13.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -315,7 +315,8 @@ static UIImage *b2l_repair_named_glyph(NSString *name, UIImage *original)
         UIImage *raster = UIGraphicsGetImageFromCurrentImageContext();
         UIGraphicsEndImageContext();
         if (raster) {
-            UIImage *out = [raster imageWithRenderingMode:original.renderingMode];
+            UIImageRenderingMode mode = original.isSymbolImage ? UIImageRenderingModeAlwaysTemplate : original.renderingMode;
+            UIImage *out = [raster imageWithRenderingMode:mode];
             if (original.flipsForRightToLeftLayoutDirection)
                 out = [out imageFlippedForRightToLeftLayoutDirection];
             return out;
@@ -375,6 +376,15 @@ static id pkg_hook(id self, SEL cmd, NSURL *url, NSString *type, id options, NSE
 static void (*pkgview_was)(id, SEL, id);
 static const void *b2l_overlay_key = &b2l_overlay_key;
 static const void *b2l_mask_key = &b2l_mask_key;
+static void b2l_layer_dump(CALayer *l, int depth, NSMutableString *out, unsigned *budget)
+{
+    if (!l || depth > 5 || *budget == 0) return;
+    (*budget)--;
+    [out appendFormat:@"\n%*s%@ b=%.0fx%.0f p=%.0f,%.0f hid=%d op=%.2f flt=%lu cf=%d ct=%d mk=%d", depth * 2, "", NSStringFromClass([l class]),
+        l.bounds.size.width, l.bounds.size.height, l.position.x, l.position.y, l.hidden, l.opacity,
+        (unsigned long)l.filters.count, l.compositingFilter != nil, l.contents != nil, l.mask != nil];
+    for (CALayer *c in l.sublayers) b2l_layer_dump(c, depth + 1, out, budget);
+}
 static void b2l_pkg_refresh(UIView *v)
 {
     UIImageView *iv = objc_getAssociatedObject(v, b2l_overlay_key);
@@ -382,22 +392,37 @@ static void b2l_pkg_refresh(UIView *v)
     if (!iv || !mask) return;
     UIView *sup = v.superview;
     if (!sup || !v.window) { iv.hidden = YES; return; }
-    if (iv.superview != sup) [sup insertSubview:iv aboveSubview:v];
-    else if (sup.subviews.lastObject != iv && [sup.subviews indexOfObject:iv] < [sup.subviews indexOfObject:v])
+    if (iv.superview != sup || [sup.subviews indexOfObject:iv] < [sup.subviews indexOfObject:v])
         [sup insertSubview:iv aboveSubview:v];
-    iv.frame = v.frame;
+    const CGFloat m = 24.0;
+    iv.frame = CGRectInset(v.frame, -m, -m);
     iv.hidden = v.hidden;
     iv.alpha = 1.0;
     CGSize sz = v.bounds.size;
     if (sz.width < 1 || sz.height < 1) return;
     v.layer.mask = nil;
-    UIGraphicsBeginImageContextWithOptions(sz, NO, 3.0);
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(sz.width + 2 * m, sz.height + 2 * m), NO, 3.0);
     CGContextRef c = UIGraphicsGetCurrentContext();
-    if (c) [v.layer renderInContext:c];
+    if (c) {
+        CGContextTranslateCTM(c, m, m);
+        CALayer *pl = v.layer.presentationLayer ?: v.layer;
+        [pl renderInContext:c];
+    }
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     v.layer.mask = mask;
     if (img) iv.image = img;
+    if (!objc_getAssociatedObject(v, @selector(description))) {
+        objc_setAssociatedObject(v, @selector(description), @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        static unsigned dumps;
+        if (dumps < 24) {
+            dumps++;
+            NSMutableString *out = [NSMutableString stringWithFormat:@"layers of %@ view %.0fx%.0f clips=%d", NSStringFromClass([v class]), sz.width, sz.height, v.clipsToBounds];
+            unsigned budget = 40;
+            b2l_layer_dump(v.layer, 0, out, &budget);
+            b2l_log(out);
+        }
+    }
 }
 static void pkgview_hook(id self, SEL cmd, id desc)
 {
@@ -477,7 +502,7 @@ static void image_added(const struct mach_header *mh, intptr_t slide)
 
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
-    b2l_log(@"b2l-springboard-v12 loaded");
+    b2l_log(@"b2l-springboard-v13 loaded");
     hook_image_lookups();
     hook_module_caps();
     _dyld_register_func_for_add_image(image_added);
