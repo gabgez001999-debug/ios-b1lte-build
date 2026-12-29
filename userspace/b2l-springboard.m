@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v14.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v15.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -376,6 +376,8 @@ static id pkg_hook(id self, SEL cmd, NSURL *url, NSString *type, id options, NSE
 static void (*pkgview_was)(id, SEL, id);
 static const void *b2l_overlay_key = &b2l_overlay_key;
 static const void *b2l_mask_key = &b2l_mask_key;
+static unsigned b2l_stat_shapes, b2l_stat_fills, b2l_stat_strokes, b2l_stat_images, b2l_stat_skipped;
+static NSMutableString *b2l_stat_notes;
 static CGLineCap b2l_cap(NSString *n)
 {
     if ([n isEqualToString:@"round"]) return kCGLineCapRound;
@@ -390,7 +392,7 @@ static CGLineJoin b2l_join(NSString *n)
 }
 static void b2l_cg_draw(CALayer *l, CGContextRef c, BOOL root)
 {
-    if (!l || l.hidden || l.opacity <= 0.001f) return;
+    if (!l || l.hidden || l.opacity <= 0.001f) { b2l_stat_skipped++; return; }
     if ([l isKindOfClass:NSClassFromString(@"CAPortalLayer")] || [l isKindOfClass:NSClassFromString(@"CABackdropLayer")]) return;
     CGRect b = l.bounds;
     CGPoint anc = CGPointMake(b.origin.x + l.anchorPoint.x * b.size.width, b.origin.y + l.anchorPoint.y * b.size.height);
@@ -415,17 +417,27 @@ static void b2l_cg_draw(CALayer *l, CGContextRef c, BOOL root)
     id contents = l.contents;
     if (contents && CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID() && b.size.width > 0 && b.size.height > 0) {
         UIImage *ui = [UIImage imageWithCGImage:(__bridge CGImageRef)contents scale:MAX(l.contentsScale, 1.0) orientation:UIImageOrientationUp];
+        b2l_stat_images++;
         [ui drawInRect:b];
     }
     if ([l isKindOfClass:[CAShapeLayer class]]) {
         CAShapeLayer *sl = (CAShapeLayer *)l;
+        b2l_stat_shapes++;
+        if (b2l_stat_notes && b2l_stat_notes.length < 700) {
+            CGRect pb = sl.path ? CGPathGetBoundingBox(sl.path) : CGRectZero;
+            const CGFloat *fc = sl.fillColor ? CGColorGetComponents(sl.fillColor) : NULL;
+            [b2l_stat_notes appendFormat:@" [shape path=%.0f,%.0f,%.0fx%.0f fill=%@ a=%.2f lw=%.1f stroke=%d op=%.2f]", pb.origin.x, pb.origin.y, pb.size.width, pb.size.height,
+                sl.fillColor ? @"y" : @"n", fc ? fc[CGColorGetNumberOfComponents(sl.fillColor) - 1] : 0.0, sl.lineWidth, sl.strokeColor != NULL, l.opacity];
+        }
         if (sl.path) {
             if (sl.fillColor) {
+                b2l_stat_fills++;
                 CGContextSetFillColorWithColor(c, sl.fillColor);
                 CGContextAddPath(c, sl.path);
                 if ([sl.fillRule isEqualToString:@"even-odd"]) CGContextEOFillPath(c); else CGContextFillPath(c);
             }
             if (sl.strokeColor && sl.lineWidth > 0) {
+                b2l_stat_strokes++;
                 CGContextSetStrokeColorWithColor(c, sl.strokeColor);
                 CGContextSetLineWidth(c, sl.lineWidth);
                 CGContextSetLineCap(c, b2l_cap(sl.lineCap));
@@ -490,13 +502,40 @@ static void b2l_pkg_refresh(UIView *v)
     if (c) {
         CGContextTranslateCTM(c, m, m);
         CALayer *pl = v.layer.presentationLayer ?: v.layer;
-        if (objc_getAssociatedObject(v, b2l_custom_key)) b2l_cg_draw(pl, c, YES);
+        if (objc_getAssociatedObject(v, b2l_custom_key)) {
+            b2l_stat_shapes = b2l_stat_fills = b2l_stat_strokes = b2l_stat_images = b2l_stat_skipped = 0;
+            b2l_stat_notes = [NSMutableString string];
+            b2l_cg_draw(pl, c, YES);
+        }
         else [pl renderInContext:c];
     }
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     v.layer.mask = mask;
     if (img) iv.image = img;
+    if (objc_getAssociatedObject(v, b2l_custom_key) && img.CGImage) {
+        NSNumber *cnt = objc_getAssociatedObject(v, @selector(setNeedsDisplay));
+        if (cnt.intValue < 3) {
+            objc_setAssociatedObject(v, @selector(setNeedsDisplay), @(cnt.intValue + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            size_t w = CGImageGetWidth(img.CGImage), h = CGImageGetHeight(img.CGImage);
+            unsigned char *buf = calloc(w * h, 4);
+            unsigned long nz = 0;
+            if (buf) {
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                CGContextRef bc = CGBitmapContextCreate(buf, w, h, 8, w * 4, cs, kCGImageAlphaPremultipliedLast);
+                if (bc) {
+                    CGContextDrawImage(bc, CGRectMake(0, 0, w, h), img.CGImage);
+                    for (size_t i = 0; i < w * h; i++) if (buf[i * 4 + 3]) nz++;
+                    CGContextRelease(bc);
+                }
+                CGColorSpaceRelease(cs);
+                free(buf);
+            }
+            b2l_log([NSString stringWithFormat:@"pkg stats view=%.0fx%.0f img=%zux%zu nonzero=%lu shapes=%u fills=%u strokes=%u images=%u skipped=%u iv=%.0f,%.0f,%.0fx%.0f hid=%d win=%d notes=%@",
+                sz.width, sz.height, w, h, nz, b2l_stat_shapes, b2l_stat_fills, b2l_stat_strokes, b2l_stat_images, b2l_stat_skipped,
+                iv.frame.origin.x, iv.frame.origin.y, iv.frame.size.width, iv.frame.size.height, iv.hidden, iv.window != nil, b2l_stat_notes ?: @""]);
+        }
+    }
     if (!objc_getAssociatedObject(v, @selector(description))) {
         objc_setAssociatedObject(v, @selector(description), @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         static unsigned dumps;
@@ -589,7 +628,7 @@ static void image_added(const struct mach_header *mh, intptr_t slide)
 
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
-    b2l_log(@"b2l-springboard-v14 loaded");
+    b2l_log(@"b2l-springboard-v15 loaded");
     hook_image_lookups();
     hook_module_caps();
     _dyld_register_func_for_add_image(image_added);
