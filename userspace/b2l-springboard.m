@@ -522,7 +522,7 @@ static void b2l_pkg_refresh(UIView *v)
             unsigned long nz = 0;
             if (buf) {
                 CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-                CGContextRef bc = CGBitmapContextCreate(buf, w, h, 8, w * 4, cs, kCGImageAlphaPremultipliedLast);
+                CGContextRef bc = CGBitmapContextCreate(buf, w, h, 8, w * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
                 if (bc) {
                     CGContextDrawImage(bc, CGRectMake(0, 0, w, h), img.CGImage);
                     for (size_t i = 0; i < w * h; i++) if (buf[i * 4 + 3]) nz++;
