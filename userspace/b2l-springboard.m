@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v15.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v16.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -578,6 +578,58 @@ static void pkgview_hook(id self, SEL cmd, id desc)
     dispatch_async(dispatch_get_main_queue(), ^{ UIView *sv = wv; if (sv) b2l_pkg_refresh(sv); });
     b2l_log([NSString stringWithFormat:@"cpu package overlay %@", d.length > 120 ? [d substringToIndex:120] : d]);
 }
+static void b2l_extension_census(void)
+{
+    static BOOL started;
+    if (started) return;
+    started = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSArray *points = @[@"com.apple.widgetkit-extension", @"com.apple.widget-extension", @"com.apple.posterkit.provider",
+                            @"com.apple.PosterKit.provider", @"com.apple.photo-poster", @"com.apple.extensionkit.poster",
+                            @"com.apple.watchkit", @"com.apple.intents-service", @"com.apple.share-services"];
+        Class ex = NSClassFromString(@"NSExtension");
+        SEL sel = NSSelectorFromString(@"extensionsWithMatchingAttributes:error:");
+        for (NSString *pt in points) {
+            NSUInteger count = 0;
+            NSMutableString *ids = [NSMutableString string];
+            NSString *err = @"";
+            if (ex && [ex respondsToSelector:sel]) {
+                NSError *e = nil;
+                NSArray *(*f)(id, SEL, NSDictionary *, NSError **) = (NSArray *(*)(id, SEL, NSDictionary *, NSError **))[ex methodForSelector:sel];
+                NSArray *r = f(ex, sel, @{ @"NSExtensionPointIdentifier": pt }, &e);
+                count = r.count;
+                for (id x in r) {
+                    NSString *i = [x respondsToSelector:NSSelectorFromString(@"identifier")] ? [x valueForKey:@"identifier"] : [x description];
+                    if (ids.length < 600) [ids appendFormat:@" %@", i];
+                }
+                if (e) err = [NSString stringWithFormat:@" err=%@", e.localizedDescription];
+            } else err = @" no-nsextension-api";
+            b2l_log([NSString stringWithFormat:@"extension census %@ count=%lu%@%@", pt, (unsigned long)count, err, ids]);
+        }
+        Class rec = NSClassFromString(@"LSApplicationExtensionRecord");
+        SEL es = NSSelectorFromString(@"enumeratorWithExtensionPointIdentifier:options:");
+        if (rec && [rec respondsToSelector:es]) {
+            for (NSString *pt in points) {
+                NSEnumerator *(*f)(id, SEL, NSString *, NSUInteger) = (NSEnumerator *(*)(id, SEL, NSString *, NSUInteger))[rec methodForSelector:es];
+                NSEnumerator *en = f(rec, es, pt, 0);
+                NSUInteger n = 0;
+                NSMutableString *ids = [NSMutableString string];
+                for (id r in en) {
+                    n++;
+                    NSString *i = [r respondsToSelector:NSSelectorFromString(@"bundleIdentifier")] ? [r valueForKey:@"bundleIdentifier"] : @"?";
+                    if (ids.length < 400) [ids appendFormat:@" %@", i];
+                }
+                b2l_log([NSString stringWithFormat:@"ls extension records %@ count=%lu%@", pt, (unsigned long)n, ids]);
+            }
+        } else b2l_log(@"ls extension records: no LSApplicationExtensionRecord api");
+        NSFileManager *fm = NSFileManager.defaultManager;
+        for (NSString *path in @[@"/System/Library/xpc/extensions.plist", @"/private/var/preferences/FeatureFlags/Domain/ExtensionKit.plist",
+                                 @"/Library/Wallpaper/Collections/Collections.plist", @"/private/var/mobile/Library/Caches/com.apple.LaunchServices"]) {
+            NSDictionary *a = [fm attributesOfItemAtPath:path error:nil];
+            b2l_log([NSString stringWithFormat:@"extension path %@ %@", path, a ? [NSString stringWithFormat:@"size=%llu", [a fileSize]] : @"MISSING"]);
+        }
+    });
+}
 static void hook_package_lookups(void)
 {
     static BOOL done;
@@ -624,11 +676,12 @@ static void image_added(const struct mach_header *mh, intptr_t slide)
     (void)mh; (void)slide;
     hook_module_caps();
     hook_package_lookups();
+    b2l_extension_census();
 }
 
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
-    b2l_log(@"b2l-springboard-v15 loaded");
+    b2l_log(@"b2l-springboard-v16 loaded");
     hook_image_lookups();
     hook_module_caps();
     _dyld_register_func_for_add_image(image_added);
