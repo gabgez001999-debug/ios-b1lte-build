@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v16.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v17.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -671,6 +671,53 @@ static void hook_image_lookups(void)
     if (m) bun2_was = (UIImage *(*)(id, SEL, NSString *, NSBundle *, id))method_setImplementation(m, (IMP)bun2_hook);
     b2l_log([NSString stringWithFormat:@"image lookups hooked: %d %d %d %d", sys1_was != NULL, sys2_was != NULL, bun1_was != NULL, bun2_was != NULL]);
 }
+static unsigned b2l_wd_count;
+static id b2l_no_policy(id self, SEL sel, id process, id ctx)
+{
+    (void)self; (void)sel; (void)process; (void)ctx;
+    if (b2l_wd_count++ < 20) b2l_log(@"watchdog policy answered none");
+    return nil;
+}
+static void b2l_spare(id self, SEL sel, id wd, id process, id reason)
+{
+    (void)self; (void)sel; (void)wd; (void)reason;
+    if (b2l_wd_count++ < 20) b2l_log([NSString stringWithFormat:@"watchdog termination of %s not carried out", process ? object_getClassName(process) : "?"]);
+}
+static void b2l_watchdogs_off(void)
+{
+    Protocol *prov = objc_getProtocol("FBProcessWatchdogProviding");
+    SEL pol = sel_registerName("watchdogPolicyForProcess:eventContext:");
+    SEL term = sel_registerName("watchdog:requestsTerminationOf:forReason:");
+    unsigned n = 0, hooked = 0;
+    Class *cl = objc_copyClassList(&n);
+    for (unsigned i = 0; cl && i < n; i++) {
+        unsigned mc = 0;
+        Method *ms = class_copyMethodList(cl[i], &mc);
+        for (unsigned k = 0; k < mc; k++) {
+            SEL name = method_getName(ms[k]);
+            const char *t = method_getTypeEncoding(ms[k]);
+            if (name == term && t && strncmp(t, "v", 1) == 0 && method_getImplementation(ms[k]) != (IMP)b2l_spare) {
+                method_setImplementation(ms[k], (IMP)b2l_spare);
+                b2l_log([NSString stringWithFormat:@"watchdog termination hook %s", class_getName(cl[i])]);
+                hooked++;
+            } else if (name == pol && prov && class_conformsToProtocol(cl[i], prov) && method_getImplementation(ms[k]) != (IMP)b2l_no_policy) {
+                method_setImplementation(ms[k], (IMP)b2l_no_policy);
+                b2l_log([NSString stringWithFormat:@"watchdog policy hook %s", class_getName(cl[i])]);
+                hooked++;
+            }
+        }
+        free(ms);
+    }
+    free(cl);
+    b2l_log([NSString stringWithFormat:@"watchdogs off: %u hooks, protocol %d", hooked, prov != NULL]);
+}
+static void b2l_watchdogs_later(void)
+{
+    dispatch_queue_t q = dispatch_queue_create("b2l.watchdogs", DISPATCH_QUEUE_SERIAL);
+    int secs[] = {4, 20, 60};
+    for (int i = 0; i < 3; i++)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)secs[i] * NSEC_PER_SEC), q, ^{ b2l_watchdogs_off(); });
+}
 static void image_added(const struct mach_header *mh, intptr_t slide)
 {
     (void)mh; (void)slide;
@@ -681,9 +728,10 @@ static void image_added(const struct mach_header *mh, intptr_t slide)
 
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
-    b2l_log(@"b2l-springboard-v16 loaded");
+    b2l_log(@"b2l-springboard-v17 loaded");
     hook_image_lookups();
     hook_module_caps();
+    b2l_watchdogs_later();
     _dyld_register_func_for_add_image(image_added);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ look(); });
 }
