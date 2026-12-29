@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v17.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v18.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -718,6 +718,22 @@ static void b2l_watchdogs_later(void)
     for (int i = 0; i < 3; i++)
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)secs[i] * NSEC_PER_SEC), q, ^{ b2l_watchdogs_off(); });
 }
+static void b2l_wallpaper_probe(void)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *base = @"/Library/Wallpaper";
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:[base stringByAppendingPathComponent:@"DefaultWallpapers~iphone.plist"]];
+    b2l_log([NSString stringWithFormat:@"wallpaper defaults %@", d ? [d description] : @"MISSING"]);
+    b2l_log([NSString stringWithFormat:@"wallpaper dir %@", [fm contentsOfDirectoryAtPath:base error:NULL]]);
+    NSString *cols = [base stringByAppendingPathComponent:@"Collections"];
+    for (NSString *c in [fm contentsOfDirectoryAtPath:cols error:NULL]) {
+        NSString *w = [[cols stringByAppendingPathComponent:c] stringByAppendingPathComponent:@"Wallpapers"];
+        NSArray *items = [fm contentsOfDirectoryAtPath:w error:NULL];
+        b2l_log([NSString stringWithFormat:@"wallpaper collection %@ count=%lu first=%@", c, (unsigned long)items.count, items.count ? [items subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)6, items.count))] : @"-"]);
+    }
+    UIScreen *sc = [UIScreen mainScreen];
+    b2l_log([NSString stringWithFormat:@"wallpaper screen bounds=%@ scale=%.2f native=%@", NSStringFromCGRect(sc.bounds), sc.scale, NSStringFromCGRect(sc.nativeBounds)]);
+}
 static void image_added(const struct mach_header *mh, intptr_t slide)
 {
     (void)mh; (void)slide;
@@ -728,10 +744,11 @@ static void image_added(const struct mach_header *mh, intptr_t slide)
 
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
-    b2l_log(@"b2l-springboard-v17 loaded");
+    b2l_log(@"b2l-springboard-v18 loaded");
     hook_image_lookups();
     hook_module_caps();
     b2l_watchdogs_later();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ b2l_wallpaper_probe(); });
     _dyld_register_func_for_add_image(image_added);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ look(); });
 }
