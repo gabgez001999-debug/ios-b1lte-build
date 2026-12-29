@@ -1,6 +1,10 @@
 name: Add wallpaper screen-class twins to existing SYSTEM
 
 on:
+  push:
+    branches: [beyond2lte-port]
+    paths:
+      - .github/workflows/add-wallpaper-fix.yml
   workflow_dispatch:
     inputs:
       base_release:
@@ -24,8 +28,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      BASE_RELEASE: ${{ inputs.base_release }}
-      CLASSES: ${{ inputs.classes }}
+      BASE_RELEASE: ${{ inputs.base_release || 'system-gpu-50318180660' }}
+      CLASSES: ${{ inputs.classes || '480w-1013h@3x~iphone,480w-1014h@3x~iphone' }}
     steps:
       - name: Checkout project
         uses: actions/checkout@v4
