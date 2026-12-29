@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v13.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v14.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -376,6 +376,90 @@ static id pkg_hook(id self, SEL cmd, NSURL *url, NSString *type, id options, NSE
 static void (*pkgview_was)(id, SEL, id);
 static const void *b2l_overlay_key = &b2l_overlay_key;
 static const void *b2l_mask_key = &b2l_mask_key;
+static CGLineCap b2l_cap(NSString *n)
+{
+    if ([n isEqualToString:@"round"]) return kCGLineCapRound;
+    if ([n isEqualToString:@"square"]) return kCGLineCapSquare;
+    return kCGLineCapButt;
+}
+static CGLineJoin b2l_join(NSString *n)
+{
+    if ([n isEqualToString:@"round"]) return kCGLineJoinRound;
+    if ([n isEqualToString:@"bevel"]) return kCGLineJoinBevel;
+    return kCGLineJoinMiter;
+}
+static void b2l_cg_draw(CALayer *l, CGContextRef c, BOOL root)
+{
+    if (!l || l.hidden || l.opacity <= 0.001f) return;
+    if ([l isKindOfClass:NSClassFromString(@"CAPortalLayer")] || [l isKindOfClass:NSClassFromString(@"CABackdropLayer")]) return;
+    CGRect b = l.bounds;
+    CGPoint anc = CGPointMake(b.origin.x + l.anchorPoint.x * b.size.width, b.origin.y + l.anchorPoint.y * b.size.height);
+    CGContextSaveGState(c);
+    if (!root) {
+        CGContextTranslateCTM(c, l.position.x, l.position.y);
+        CGContextConcatCTM(c, CATransform3DGetAffineTransform(l.transform));
+        CGContextTranslateCTM(c, -anc.x, -anc.y);
+    }
+    BOOL group = l.opacity < 0.999f;
+    if (group) { CGContextSetAlpha(c, l.opacity); CGContextBeginTransparencyLayer(c, NULL); }
+    if (l.masksToBounds && b.size.width > 0 && b.size.height > 0) {
+        CGPathRef cp = CGPathCreateWithRoundedRect(b, MIN(l.cornerRadius, MIN(b.size.width, b.size.height) / 2), MIN(l.cornerRadius, MIN(b.size.width, b.size.height) / 2), NULL);
+        CGContextAddPath(c, cp); CGContextClip(c); CGPathRelease(cp);
+    }
+    if (l.backgroundColor && b.size.width > 0 && b.size.height > 0) {
+        CGFloat r = MIN(l.cornerRadius, MIN(b.size.width, b.size.height) / 2);
+        CGPathRef bp = CGPathCreateWithRoundedRect(b, r, r, NULL);
+        CGContextSetFillColorWithColor(c, l.backgroundColor);
+        CGContextAddPath(c, bp); CGContextFillPath(c); CGPathRelease(bp);
+    }
+    id contents = l.contents;
+    if (contents && CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID() && b.size.width > 0 && b.size.height > 0) {
+        UIImage *ui = [UIImage imageWithCGImage:(__bridge CGImageRef)contents scale:MAX(l.contentsScale, 1.0) orientation:UIImageOrientationUp];
+        [ui drawInRect:b];
+    }
+    if ([l isKindOfClass:[CAShapeLayer class]]) {
+        CAShapeLayer *sl = (CAShapeLayer *)l;
+        if (sl.path) {
+            if (sl.fillColor) {
+                CGContextSetFillColorWithColor(c, sl.fillColor);
+                CGContextAddPath(c, sl.path);
+                if ([sl.fillRule isEqualToString:@"even-odd"]) CGContextEOFillPath(c); else CGContextFillPath(c);
+            }
+            if (sl.strokeColor && sl.lineWidth > 0) {
+                CGContextSetStrokeColorWithColor(c, sl.strokeColor);
+                CGContextSetLineWidth(c, sl.lineWidth);
+                CGContextSetLineCap(c, b2l_cap(sl.lineCap));
+                CGContextSetLineJoin(c, b2l_join(sl.lineJoin));
+                CGContextSetMiterLimit(c, sl.miterLimit);
+                if (sl.lineDashPattern.count) {
+                    CGFloat dash[16]; NSUInteger n = MIN(sl.lineDashPattern.count, (NSUInteger)16);
+                    for (NSUInteger i = 0; i < n; i++) dash[i] = [sl.lineDashPattern[i] doubleValue];
+                    CGContextSetLineDash(c, sl.lineDashPhase, dash, n);
+                }
+                CGContextAddPath(c, sl.path);
+                CGContextStrokePath(c);
+            }
+        }
+    }
+    if (l.borderWidth > 0 && l.borderColor) {
+        CGFloat r = MIN(l.cornerRadius, MIN(b.size.width, b.size.height) / 2);
+        CGPathRef bp = CGPathCreateWithRoundedRect(b, r, r, NULL);
+        CGContextSetStrokeColorWithColor(c, l.borderColor);
+        CGContextSetLineWidth(c, l.borderWidth);
+        CGContextAddPath(c, bp); CGContextStrokePath(c); CGPathRelease(bp);
+    }
+    if (l.sublayers.count) {
+        CGContextSaveGState(c);
+        CGContextTranslateCTM(c, anc.x, anc.y);
+        CGContextConcatCTM(c, CATransform3DGetAffineTransform(l.sublayerTransform));
+        CGContextTranslateCTM(c, -anc.x, -anc.y);
+        for (CALayer *sub in l.sublayers) b2l_cg_draw(sub, c, NO);
+        CGContextRestoreGState(c);
+    }
+    if (group) CGContextEndTransparencyLayer(c);
+    CGContextRestoreGState(c);
+}
+static const void *b2l_custom_key = &b2l_custom_key;
 static void b2l_layer_dump(CALayer *l, int depth, NSMutableString *out, unsigned *budget)
 {
     if (!l || depth > 5 || *budget == 0) return;
@@ -406,7 +490,8 @@ static void b2l_pkg_refresh(UIView *v)
     if (c) {
         CGContextTranslateCTM(c, m, m);
         CALayer *pl = v.layer.presentationLayer ?: v.layer;
-        [pl renderInContext:c];
+        if (objc_getAssociatedObject(v, b2l_custom_key)) b2l_cg_draw(pl, c, YES);
+        else [pl renderInContext:c];
     }
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
@@ -440,6 +525,8 @@ static void pkgview_hook(id self, SEL cmd, id desc)
     iv.userInteractionEnabled = NO;
     iv.contentMode = UIViewContentModeScaleToFill;
     CALayer *mask = [CALayer layer];
+    for (NSString *k in @[@"LowPower", @"Timer", @"replaykit", @"Mirroring", @"Brightness", @"OrientationLock"])
+        if ([d containsString:k]) { objc_setAssociatedObject(v, b2l_custom_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC); break; }
     objc_setAssociatedObject(v, b2l_overlay_key, iv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(v, b2l_mask_key, mask, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     v.layer.mask = mask;
@@ -502,7 +589,7 @@ static void image_added(const struct mach_header *mh, intptr_t slide)
 
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
-    b2l_log(@"b2l-springboard-v13 loaded");
+    b2l_log(@"b2l-springboard-v14 loaded");
     hook_image_lookups();
     hook_module_caps();
     _dyld_register_func_for_add_image(image_added);
