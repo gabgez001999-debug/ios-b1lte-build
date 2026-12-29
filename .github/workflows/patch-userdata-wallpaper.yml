@@ -1,0 +1,100 @@
+name: Patch USERDATA wallpapers for the 480x1013 screen
+
+on:
+  push:
+    branches: [beyond2lte-port]
+    paths:
+      - .github/workflows/patch-userdata-wallpaper.yml
+  workflow_dispatch:
+    inputs:
+      base_release:
+        description: Release holding userdata.img.zst parts
+        type: string
+        default: images-beyond2lte-47514719576
+      classes:
+        description: Screen classes to add, separated by commas
+        type: string
+        default: 480w-1013h@3x~iphone,480w-1014h@3x~iphone
+
+permissions:
+  contents: write
+
+jobs:
+  userdata:
+    runs-on: macos-26-intel
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      BASE_RELEASE: ${{ inputs.base_release || 'images-beyond2lte-47514719576' }}
+      CLASSES: ${{ inputs.classes || '480w-1013h@3x~iphone,480w-1014h@3x~iphone' }}
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+        with:
+          path: project
+
+      - name: Install zstd
+        run: command -v zstd >/dev/null || HOMEBREW_NO_INSTALL_UPGRADE=1 brew install zstd
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          free_gib() { df -g /System/Volumes/Data | awk 'NR==2{print $4}'; }
+          echo "free: $(free_gib) GiB"
+          if [ "$(free_gib)" -lt 110 ]; then
+            selected="$(xcode-select -p | sed 's|/Contents/Developer||')"
+            for app in /Applications/Xcode*.app; do
+              [ "$app" = "$selected" ] || sudo rm -rf "$app"
+            done
+            sudo rm -rf /Library/Developer/CoreSimulator "$HOME/Library/Developer/CoreSimulator"
+          fi
+          echo "free after: $(free_gib) GiB"
+
+      - name: Download and verify USERDATA
+        run: |
+          set -euo pipefail
+          mkdir -p dl work
+          gh release download "$BASE_RELEASE" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'userdata.img.zst.part-*' --pattern SHA256SUMS-raw.txt --dir dl
+          cat dl/userdata.img.zst.part-* | zstd -d -q -o work/userdata.img
+          rm -f dl/userdata.img.zst.part-*
+          expected="$(awk '$2=="userdata.img"{print $1}' dl/SHA256SUMS-raw.txt)"
+          actual="$(shasum -a 256 work/userdata.img | awk '{print $1}')"
+          echo "expected $expected actual $actual"
+          test "$actual" = "$expected"
+          head -c 4096 work/userdata.img > work/header-before.bin
+
+      - name: Patch wallpapers
+        run: |
+          set -euo pipefail
+          mnt=$(hdiutil attach -plist -nobrowse -owners on -imagekey diskimage-class=CRawDiskImage work/userdata.img |
+            python3 -c 'import plistlib,sys; p=plistlib.loads(sys.stdin.buffer.read()); print(next((e["mount-point"] for e in p.get("system-entities", []) if e.get("mount-point")), ""))')
+          test -n "$mnt"
+          trap 'hdiutil detach "$mnt" >/dev/null 2>&1 || hdiutil detach -force "$mnt" >/dev/null 2>&1 || true' EXIT
+          mdutil -i off "$mnt" >/dev/null 2>&1 || true
+          sudo python3 project/tools/b1l/wallpaper-fix.py "$mnt" --classes "$CLASSES" --keep-default
+          sync
+          ls "$mnt/Library/Wallpaper/Collections/iOS_17~iphone.wallpaperCollection/Wallpapers" || true
+          hdiutil detach "$mnt"
+          trap - EXIT
+
+      - name: Check identity and publish
+        run: |
+          set -euo pipefail
+          head -c 4096 work/userdata.img > work/header-after.bin
+          python3 - <<'PY'
+          a=open('work/header-before.bin','rb').read(); b=open('work/header-after.bin','rb').read()
+          print('createDate same:', a[1040:1044]==b[1040:1044], 'volume id same:', a[1128:1136]==b[1128:1136])
+          assert a[1040:1044]==b[1040:1044] and a[1128:1136]==b[1128:1136]
+          PY
+          mkdir -p dist
+          zstd -T0 -3 -q -c work/userdata.img | split -b 1900m - dist/userdata.img.zst.part-
+          shasum -a 256 work/userdata.img | sed 's|work/userdata.img|userdata.img|' > dist/SHA256SUMS-raw.txt
+          ls -l dist
+          tag="userdata-wallpaper-$GITHUB_RUN_ID"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "USERDATA with wallpaper twins, run $GITHUB_RUN_ID" \
+            --notes "Base $BASE_RELEASE with screen-class twins $CLASSES. Volume identity unchanged, existing SYSTEM stays valid."
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber dist/*

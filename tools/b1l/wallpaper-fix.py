@@ -110,6 +110,7 @@ def default_stripe(library):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('mounted_root')
+    parser.add_argument('--keep-default', action='store_true')
     parser.add_argument('--classes', default='480w-1013h@3x~iphone,480w-1014h@3x~iphone')
     args = parser.parse_args()
     library = os.path.join(args.mounted_root, 'Library')
@@ -121,7 +122,9 @@ def main():
             print(here, sorted(os.listdir(here))[:60] if os.path.isdir(here) else 'missing')
         sys.exit(1)
     twins(collections, [c for c in args.classes.split(',') if c])
-    if stripe_present(collections):
+    if args.keep_default:
+        print('default wallpaper left alone')
+    elif stripe_present(collections):
         default_stripe(library)
     else:
         print('stripe collection not found; default left alone')
