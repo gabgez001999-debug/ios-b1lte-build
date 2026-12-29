@@ -1,0 +1,74 @@
+name: Add wallpaper screen-class twins to existing SYSTEM
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_release:
+        description: Existing SYSTEM release to preserve
+        type: string
+        required: true
+        default: system-gpu-50318180660
+      classes:
+        description: Screen classes to add, separated by commas
+        type: string
+        default: 480w-1013h@3x~iphone,480w-1014h@3x~iphone
+
+permissions:
+  contents: write
+
+jobs:
+  system:
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      BASE_RELEASE: ${{ inputs.base_release }}
+      CLASSES: ${{ inputs.classes }}
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: project
+
+      - name: Install zstd
+        run: command -v zstd >/dev/null || HOMEBREW_NO_INSTALL_UPGRADE=1 brew install zstd
+
+      - name: Download and verify existing SYSTEM
+        run: |
+          set -euo pipefail
+          mkdir -p dl project/out/system
+          gh release download "$BASE_RELEASE" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'system.img.zst' --pattern 'SHA256SUMS-raw.txt' --dir dl
+          expected="$(awk '$2=="system.img"{print $1}' dl/SHA256SUMS-raw.txt)"
+          test -n "$expected"
+          zstd -d -q -f dl/system.img.zst -o project/out/system/b1l-system.img
+          actual="$(shasum -a 256 project/out/system/b1l-system.img | awk '{print $1}')"
+          test "$actual" = "$expected"
+
+      - name: Add wallpaper twins
+        run: |
+          set -euo pipefail
+          image=project/out/system/b1l-system.img
+          mnt=$(hdiutil attach -plist -nobrowse -imagekey diskimage-class=CRawDiskImage "$image" |
+            python3 -c 'import plistlib,sys; p=plistlib.loads(sys.stdin.buffer.read()); print(next((e["mount-point"] for e in p.get("system-entities", []) if e.get("mount-point")), ""))')
+          test -n "$mnt"
+          trap 'hdiutil detach "$mnt" >/dev/null 2>&1 || hdiutil detach -force "$mnt" >/dev/null 2>&1 || true' EXIT
+          mdutil -i off "$mnt" >/dev/null 2>&1 || true
+          python3 project/tools/b1l/wallpaper-fix.py "$mnt" --classes "$CLASSES"
+          sync
+
+      - name: Compress and publish updated SYSTEM
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          zstd -T0 -3 -q -o dist/system.img.zst project/out/system/b1l-system.img
+          shasum -a 256 project/out/system/b1l-system.img | \
+            sed 's|project/out/system/b1l-system.img|system.img|' > dist/SHA256SUMS-raw.txt
+          tag="system-wallpaper-$GITHUB_RUN_ID"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "SYSTEM with wallpaper twins, run $GITHUB_RUN_ID" \
+            --notes "Base $BASE_RELEASE with wallpaper screen-class twins and Stripe default. USERDATA untouched."
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber dist/*
