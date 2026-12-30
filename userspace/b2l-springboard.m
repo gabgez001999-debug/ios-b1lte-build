@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v18.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v19.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -742,9 +742,66 @@ static void image_added(const struct mach_header *mh, intptr_t slide)
     b2l_extension_census();
 }
 
+static IMP b2l_poster_orig;
+static unsigned b2l_poster_hits;
+static UIImage *b2l_poster_cpu_image(UIView *view)
+{
+    CGSize size = view.bounds.size;
+    if (size.width < 1 || size.height < 1) size = CGSizeMake(1, 1);
+    UIGraphicsBeginImageContextWithOptions(size, NO, 0);
+    CGContextRef c = UIGraphicsGetCurrentContext();
+    if (c) [view.layer renderInContext:c];
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img;
+}
+static id b2l_poster_image_for_view(id self, SEL sel, id view)
+{
+    id result = nil;
+    @try {
+        result = ((id (*)(id, SEL, id))b2l_poster_orig)(self, sel, view);
+    } @catch (NSException *e) {
+        if (b2l_poster_hits++ < 20) b2l_log([NSString stringWithFormat:@"poster preview exception caught: %@", e.reason]);
+        result = nil;
+    }
+    if (!result && [view isKindOfClass:[UIView class]]) {
+        result = b2l_poster_cpu_image(view);
+        if (b2l_poster_hits++ < 20) b2l_log([NSString stringWithFormat:@"poster preview fallback image %@", result]);
+    }
+    return result;
+}
+static void b2l_poster_hook(void)
+{
+    if (b2l_poster_orig) return;
+    Class cls = objc_getClass("PBFHomeScreenPreviewImageBuilder");
+    SEL sel = sel_registerName("_imageForView:");
+    Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
+    if (!m) { b2l_log(@"poster hook: class or method missing"); return; }
+    char *ret = method_copyReturnType(m);
+    b2l_log([NSString stringWithFormat:@"poster hook: _imageForView: type %s return %s", method_getTypeEncoding(m), ret]);
+    BOOL ok = ret && ret[0] == '@';
+    free(ret);
+    if (!ok) return;
+    b2l_poster_orig = method_setImplementation(m, (IMP)b2l_poster_image_for_view);
+    b2l_log(@"poster hook installed");
+}
+static void b2l_poster_init(void)
+{
+    b2l_log(@"b2l-springboard-v19 loaded in PosterBoard");
+    b2l_poster_hook();
+    int secs[] = {1, 3, 8};
+    for (int i = 0; i < 3; i++)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)secs[i] * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ b2l_poster_hook(); });
+}
+
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
-    b2l_log(@"b2l-springboard-v18 loaded");
+    const char *me = getprogname();
+    if (me && strcmp(me, "PosterBoard") == 0) {
+        b2l_poster_init();
+        return;
+    }
+    b2l_log(@"b2l-springboard-v19 loaded");
     hook_image_lookups();
     hook_module_caps();
     b2l_watchdogs_later();
