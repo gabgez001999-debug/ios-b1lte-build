@@ -1,0 +1,82 @@
+name: Inspect a binary from the USERDATA image
+
+on:
+  push:
+    branches: [beyond2lte-port]
+    paths:
+      - .github/workflows/inspect-userdata-binary.yml
+  workflow_dispatch:
+    inputs:
+      base_release:
+        type: string
+        default: userdata-wallpaper-52625799801
+      binary:
+        type: string
+        default: /System/Library/PreferenceBundles/WallpaperSettings.bundle/WallpaperSettings
+      offsets:
+        type: string
+        default: "156004 154373 113181"
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: macos-26-intel
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASE_RELEASE: ${{ inputs.base_release || 'userdata-wallpaper-52625799801' }}
+      BINARY: ${{ inputs.binary || '/System/Library/PreferenceBundles/WallpaperSettings.bundle/WallpaperSettings' }}
+      OFFSETS: ${{ inputs.offsets || '156004 154373 113181' }}
+    steps:
+      - name: Install zstd
+        run: command -v zstd >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
+
+      - name: Download USERDATA
+        run: |
+          set -euo pipefail
+          mkdir -p dl work
+          gh release download "$BASE_RELEASE" --repo "$GITHUB_REPOSITORY" --pattern 'userdata.img.zst.part-*' --dir dl
+          cat dl/userdata.img.zst.part-* | zstd -d -q -o work/userdata.img
+          rm -rf dl
+
+      - name: Extract and disassemble
+        run: |
+          set -euo pipefail
+          mnt=$(hdiutil attach -plist -nobrowse -readonly -imagekey diskimage-class=CRawDiskImage work/userdata.img |
+            python3 -c 'import plistlib,sys; p=plistlib.loads(sys.stdin.buffer.read()); print(next((e["mount-point"] for e in p.get("system-entities", []) if e.get("mount-point")), ""))')
+          test -n "$mnt"
+          for root in "$mnt" "$mnt/private/preboot/Cryptexes/OS" "$mnt/private/preboot/Cryptexes/App"; do
+            if [ -f "$root$BINARY" ]; then cp "$root$BINARY" work/bin; echo "found in $root"; break; fi
+          done
+          hdiutil detach "$mnt" >/dev/null
+          test -f work/bin
+          file work/bin
+          lipo -archs work/bin || true
+          xcrun lipo work/bin -thin arm64e -output work/arm64e 2>/dev/null || xcrun lipo work/bin -thin arm64 -output work/arm64e 2>/dev/null || cp work/bin work/arm64e
+          otool -l work/arm64e | grep -A4 "segname __TEXT" | head -8
+          base=$(otool -l work/arm64e | awk '/segname __TEXT/{f=1} f&&/vmaddr/{print $2; exit}')
+          echo "base $base"
+          xcrun nm -n work/arm64e 2>/dev/null | awk '{print $1, $3}' > work/syms.txt || true
+          wc -l work/syms.txt
+          for off in $OFFSETS; do
+            addr=$(python3 -c "print(hex(int('$base',16)+$off))")
+            echo "=== offset $off address $addr"
+            python3 - "$addr" <<'PY'
+          import sys
+          t=int(sys.argv[1],16); best=None
+          for line in open('work/syms.txt'):
+              p=line.split()
+              if len(p)<2: continue
+              try: a=int(p[0],16)
+              except: continue
+              if a<=t: best=(a,p[1])
+              else: break
+          print('nearest symbol:', best and (hex(best[0]), best[1], t-best[0]))
+          PY
+            start=$(python3 -c "print(hex(int('$addr',16)-0x80))"); stop=$(python3 -c "print(hex(int('$addr',16)+0x20))")
+            xcrun llvm-objdump -d --no-show-raw-insn --start-address=$start --stop-address=$stop work/arm64e | tail -50
+          done
+          echo "=== strings with Wallpaper/poster/nil"
+          strings -a work/arm64e | grep -i -E "fatal|unexpectedly|poster|nil|collection" | head -60
