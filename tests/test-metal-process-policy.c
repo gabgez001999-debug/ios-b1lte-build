@@ -16,10 +16,13 @@ int main(void)
     assert(b2l_metal_process_allowed("iconservicesagent", false, true, false));
     assert(b2l_metal_process_allowed("WidgetRenderer_Default", false, true, false));
 
-    /* Do not re-enable the known-unstable poster or WebKit GPU paths. */
-    assert(!b2l_metal_process_allowed("SBRendererService", false, true, false));
+    /* Wallpaper processes get the Mali; WebKit GPU stays out. */
+    assert(b2l_metal_process_allowed("SBRendererService", false, false, false));
+    assert(b2l_metal_process_allowed("PosterBoard", false, false, false));
+    assert(b2l_metal_process_allowed("MercuryPosterExtension", false, false, false));
+    assert(b2l_metal_process_allowed("CollectionsPoster", false, false, false));
     assert(!b2l_metal_process_allowed("com.apple.WebKit.GPU", false, true, false));
-    assert(!b2l_metal_process_allowed("PosterBoard", false, true, false));
+    assert(!b2l_metal_process_allowed("PosterBoard", false, true, true));
 
     /* Explicit app disable still wins over the icon/widget opt-in. */
     assert(!b2l_metal_process_allowed("WidgetRenderer_Default", false, true, true));

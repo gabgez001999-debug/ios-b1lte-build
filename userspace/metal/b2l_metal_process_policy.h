@@ -13,6 +13,14 @@
 #include <string.h>
 
 static inline bool
+b2l_metal_wallpaper_process(const char *process)
+{
+    return strcmp(process, "PosterBoard") == 0 ||
+           strcmp(process, "SBRendererService") == 0 ||
+           strstr(process, "Poster") != NULL;
+}
+
+static inline bool
 b2l_metal_process_allowed(const char *process, bool gpu_all,
                           bool gpu_icons, bool gpu_apps_disabled)
 {
@@ -22,7 +30,11 @@ b2l_metal_process_allowed(const char *process, bool gpu_all,
         return false;
     if (strcmp(process, "backboardd") == 0)
         return true;
-    if (gpu_apps_disabled || !gpu_icons)
+    if (gpu_apps_disabled)
+        return false;
+    if (b2l_metal_wallpaper_process(process))
+        return true;
+    if (!gpu_icons)
         return false;
 
     return strcmp(process, "SpringBoard") == 0 ||
