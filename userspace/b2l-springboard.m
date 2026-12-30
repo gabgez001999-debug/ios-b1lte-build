@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v19.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v20.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -787,21 +787,58 @@ static void b2l_poster_hook(void)
 }
 static void b2l_poster_init(void)
 {
-    b2l_log(@"b2l-springboard-v19 loaded in PosterBoard");
+    b2l_log(@"b2l-springboard-v20 loaded in PosterBoard");
     b2l_poster_hook();
     int secs[] = {1, 3, 8};
     for (int i = 0; i < 3; i++)
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)secs[i] * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ b2l_poster_hook(); });
 }
 
+static IMP b2l_cg_init_orig;
+static unsigned b2l_cg_nil_hits;
+static CGImageRef b2l_blank_cg(void)
+{
+    static CGImageRef blank;
+    if (!blank) {
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef c = CGBitmapContextCreate(NULL, 8, 8, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGContextSetRGBFillColor(c, 0.12, 0.12, 0.14, 1);
+        CGContextFillRect(c, CGRectMake(0, 0, 8, 8));
+        blank = CGBitmapContextCreateImage(c);
+        CGContextRelease(c);
+        CGColorSpaceRelease(cs);
+    }
+    return blank;
+}
+static id b2l_cg_init_safe(id self, SEL sel, CGImageRef image, NSInteger orientation)
+{
+    if (!image) {
+        if (b2l_cg_nil_hits++ < 20) b2l_log(@"UIImage initWithCGImage: got NULL, using a blank image");
+        image = b2l_blank_cg();
+    }
+    return ((id (*)(id, SEL, CGImageRef, NSInteger))b2l_cg_init_orig)(self, sel, image, orientation);
+}
+static void b2l_prefs_init(void)
+{
+    b2l_log(@"b2l-springboard-v20 loaded in Preferences");
+    Method m = class_getInstanceMethod([UIImage class], sel_registerName("initWithCGImage:imageOrientation:"));
+    if (!m) { b2l_log(@"prefs hook: initWithCGImage:imageOrientation: missing"); return; }
+    b2l_cg_init_orig = method_setImplementation(m, (IMP)b2l_cg_init_safe);
+    b2l_log(@"prefs hook installed");
+}
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
+    const char *me0 = getprogname();
+    if (me0 && strcmp(me0, "Preferences") == 0) {
+        b2l_prefs_init();
+        return;
+    }
     const char *me = getprogname();
     if (me && strcmp(me, "PosterBoard") == 0) {
         b2l_poster_init();
         return;
     }
-    b2l_log(@"b2l-springboard-v19 loaded");
+    b2l_log(@"b2l-springboard-v20 loaded");
     hook_image_lookups();
     hook_module_caps();
     b2l_watchdogs_later();

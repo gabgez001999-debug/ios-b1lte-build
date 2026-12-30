@@ -56,7 +56,7 @@ b2l_exec_render_env(struct image_params *imgp, int pointer_size)
 	return 0;
 }
 
-/* B1L-0026: b2l-springboard-v19.dylib in SpringBoard (blue placeholder behind
+/* B1L-0026: b2l-springboard-v20.dylib in SpringBoard (blue placeholder behind
  * the wallpaper windows; userspace/b2l-springboard.m), the way ios-a5xelte
  * herolte inserts libherosb. dyld honours DYLD_INSERT_LIBRARIES only when the
  * AMFI policy answers call 90 for this pid (b2l_amfi_constraint.h).
@@ -64,7 +64,9 @@ b2l_exec_render_env(struct image_params *imgp, int pointer_size)
 #define B2L_SB_PATH "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
 #define B2L_PB_PATH "/Applications/PosterBoard.app/PosterBoard"
 int b2l_pb_dyld_pid = -1;
-#define B2L_SB_LIB  "/usr/local/lib/b2l-springboard-v19.dylib"
+#define B2L_PF_PATH "/Applications/Preferences.app/Preferences"
+int b2l_pf_dyld_pid = -1;
+#define B2L_SB_LIB  "/usr/local/lib/b2l-springboard-v20.dylib"
 int b2l_sb_dyld_pid = -1;
 int b2l_bb_dyld_pid = -1;      /* B1L-0031: backboardd given the EAGL bridge */
 #define B2L_BB_PATH "/usr/libexec/backboardd"
@@ -185,11 +187,13 @@ b2l_exec_sb_inject(struct image_params *imgp, int pointer_size)
 	if (!enabled || (pointer_size != 4 && pointer_size != 8)) return 0;
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 	int poster = !strcmp(path, B2L_PB_PATH);
-	if (strcmp(path, B2L_SB_PATH) && !poster) return 0;
+	int prefs = !strcmp(path, B2L_PF_PATH);
+	if (strcmp(path, B2L_SB_PATH) && !poster && !prefs) return 0;
 	vnode_t lib = NULLVP;
 	if (vnode_lookup(B2L_SB_LIB, 0, &lib, vfs_context_kernel())) return 0;
 	vnode_put(lib);
 	if (poster) b2l_pb_dyld_pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
+	else if (prefs) b2l_pf_dyld_pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
 	else b2l_sb_dyld_pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
 	if (b2l_exec_env_has(imgp, "DYLD_INSERT_LIBRARIES=", sizeof("DYLD_INSERT_LIBRARIES=") - 1)) return 0;
 	size_t len = sizeof(setting);
