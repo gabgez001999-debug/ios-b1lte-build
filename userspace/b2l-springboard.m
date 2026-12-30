@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v20.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v21.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -17,7 +17,7 @@
 #include <dlfcn.h>
 #include <mach-o/getsect.h>
 
-#define B2L_FORCE_WALLPAPER 1   /* B1L-0337: 1 puts the built-in picture back over the wallpaper windows */
+#define B2L_FORCE_WALLPAPER 0   /* B1L-0337: 1 puts the built-in picture back over the wallpaper windows */
 static const NSInteger kB2LTag = 0x42324c42;
 static unsigned rounds;
 static FILE *b2l_logfile;
@@ -787,7 +787,7 @@ static void b2l_poster_hook(void)
 }
 static void b2l_poster_init(void)
 {
-    b2l_log(@"b2l-springboard-v20 loaded in PosterBoard");
+    b2l_log(@"b2l-springboard-v21 loaded in PosterBoard");
     b2l_poster_hook();
     int secs[] = {1, 3, 8};
     for (int i = 0; i < 3; i++)
@@ -820,7 +820,7 @@ static id b2l_cg_init_safe(id self, SEL sel, CGImageRef image, NSInteger orienta
 }
 static void b2l_prefs_init(void)
 {
-    b2l_log(@"b2l-springboard-v20 loaded in Preferences");
+    b2l_log(@"b2l-springboard-v21 loaded in Preferences");
     Method m = class_getInstanceMethod([UIImage class], sel_registerName("initWithCGImage:imageOrientation:"));
     if (!m) { b2l_log(@"prefs hook: initWithCGImage:imageOrientation: missing"); return; }
     b2l_cg_init_orig = method_setImplementation(m, (IMP)b2l_cg_init_safe);
@@ -838,7 +838,7 @@ __attribute__((constructor)) static void b2l_springboard_init(void)
         b2l_poster_init();
         return;
     }
-    b2l_log(@"b2l-springboard-v20 loaded");
+    b2l_log(@"b2l-springboard-v21 loaded");
     hook_image_lookups();
     hook_module_caps();
     b2l_watchdogs_later();
