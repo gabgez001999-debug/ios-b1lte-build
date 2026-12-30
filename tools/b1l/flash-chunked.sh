@@ -16,7 +16,8 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/b1l-flash.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
 
 guard() {
   $adb shell "[ \"\$(id -u)\" = 0 ] && [ \"\$(getprop ro.boot.em.model)\" = $B2L_MODEL ] &&
-    [ \"\$(readlink -f /dev/block/by-name/$name)\" = $block ] &&
+    { [ \"\$(readlink -f /dev/block/by-name/$name 2>/dev/null)\" = $block ] ||
+      grep -qix \"PARTNAME=$name\" /sys/class/block/${block##*/}/uevent; } &&
     [ \"\$(blockdev --getsize64 $block)\" = $partition_bytes ] &&
     ! grep -q '^$block ' /proc/mounts && echo GUARD_OK" | grep -q GUARD_OK ||
     { echo "guard failed: identity, partition or mount state changed" >&2; exit 1; }
