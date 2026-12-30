@@ -80,3 +80,12 @@ jobs:
           done
           echo "=== strings with Wallpaper/poster/nil"
           strings -a work/arm64e | grep -i -E "fatal|unexpectedly|poster|nil|collection" | head -60
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: inspected-binary
+          path: |
+            work/bin
+            work/syms.txt
+          retention-days: 3
