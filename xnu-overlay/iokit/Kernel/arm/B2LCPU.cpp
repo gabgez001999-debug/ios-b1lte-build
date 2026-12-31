@@ -21,7 +21,10 @@ extern "C" int get_preemption_level(void);
 #include "b2l_rtc.h"
 #include "B2LMali.h"
 #include "B2LThermal.h"
+#include <sys/errno.h>
+#include <libkern/libkern.h>
 #include "B2LAudio.h"   /* B1L-0210: audio stage A0, read-only */
+#include "B2LMic.h"     /* microphones: CS47L93 via ABOX UAIF0 -> NSRC0 -> SIFM0 -> WDMA1, /dev/hakios-mic */
 #include "B2LBattery.h" /* B1L-0354: MAX77705 gauge and charger, read-only */
 extern "C" void hakios_mali_init(void);   /* bsd/dev/b2l_mali_core.c (G3) */
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -400,6 +403,57 @@ extern "C" int64_t b2l_pmic_rtc_seconds(void)
     IOLog("B2L RTC: 20%02u-%02u-%02u %02u:%02u:%02u UTC -> %lld\n", d[6] & 0x7f, d[5] & 0x0f, d[4] & 0x1f,
         d[2] & 0x1f, d[1] & 0x7f, d[0] & 0x7f, t);
     return t;
+}
+
+/* ---- PMIC registers for the audio codec's supply (B2LMic.h), as d200p's B2LMali::pmicCall(): S2MPS19
+ * "PM" registers (type 1) through ACPM MFD on channel 2. One caller at a time: the channel has one queue, and
+ * two callers at once would take each other's reply. Bounded wait without sleeping, as the power-off path
+ * (which uses the same channel) cannot sleep either. Only LDO18M (0x57, vdd_codec_1p2) may be written and
+ * never above 1.2 V (voltage field 0x3f <= 0x28); every other register and function is refused. ---- */
+static bool b2l_pmic_busy;
+static bool b2l_pmic_take(void)
+{
+    for (uint32_t us = 0; us < 100000; us += 10) {
+        if (!__atomic_exchange_n(&b2l_pmic_busy, true, __ATOMIC_ACQUIRE)) return true;
+        IODelay(10);
+    }
+    return false;
+}
+static void b2l_pmic_drop(bool taken)
+{
+    if (taken) __atomic_store_n(&b2l_pmic_busy, false, __ATOMIC_RELEASE);
+}
+static int b2l_mfd_pm(struct b2l_acpm *a, uint32_t type, uint32_t reg, uint32_t func, uint32_t arg, uint32_t out[4])
+{
+    out[0] = (type & 0xf) << 8 | (reg & 0xff); out[1] = (func & 0xff) | (arg & 0xff) << 8; out[2] = out[3] = 0;
+    if (b2l_acpm_xfer(a, out)) return -1;
+    return ((out[1] >> 24) & 0xff) ? -2 : 0;
+}
+extern "C" int b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v)
+{
+    static struct b2l_acpm acpm2;
+    static bool ready;
+    if (!v || type != 1 || reg > 0xff || func > 1) return -1;
+    if (func == 1 && !(reg == 0x57 && (*v & 0x3fu) <= 0x28)) return -1;
+    if (!b2l_pmic_take()) return -1;
+    int e = -1;
+    if (!ready) {
+        acpm2.sram = (volatile uint8_t *)ml_io_map(B2L_ACPM_SRAM_PA, B2L_ACPM_SRAM_SIZE);
+        acpm2.mbox = (volatile uint8_t *)ml_io_map(B2L_ACPM_MBOX_PA, B2L_ACPM_MBOX_SIZE);
+        if (acpm2.sram && acpm2.mbox && b2l_acpm_parse_ch(&acpm2, 2) == 0) {
+            acpm2.reply = 1;
+            /* drop replies left by the bootloader, as b2l_pmic_rtc_seconds() does */
+            if (b2l_acpm_rd(&acpm2, acpm2.rx_front) < acpm2.len) b2l_acpm_wr(&acpm2, acpm2.rx_rear, b2l_acpm_rd(&acpm2, acpm2.rx_front));
+            ready = true;
+        }
+    }
+    if (ready) {
+        uint32_t c[4];
+        e = b2l_mfd_pm(&acpm2, type, reg, func, func == 1 ? *v : 0, c);
+        if (e == 0 && func == 0) *v = (uint8_t)((c[1] >> 8) & 0xff);
+    }
+    b2l_pmic_drop(true);
+    return e;
 }
 
 static void b2l_measure_all(const char *when, processor_t const procs[MAX_CPUS])

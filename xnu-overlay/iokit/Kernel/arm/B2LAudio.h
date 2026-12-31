@@ -209,6 +209,16 @@ static inline void b2l_aud_wr(volatile uint8_t *b, uint32_t off, uint32_t v)
 /* Closed only when software forced the gate shut (manual, value 0). */
 static inline bool b2l_aud_gate_open(uint32_t g) { return !((g & (1u << 20)) && !(g & (1u << 21))); }
 static inline bool b2l_aud_qch_open(uint32_t q) { return (q & 3u) != 0; }
+/* Microphone port (B2LMic.h): change the bits of one register without touching the others. The codec's pins
+ * (PERIC0 gpp0, gpg1) are nobody else's in this port; QCH_DISABLE's UAIF0 bit is changed under b2l_aud_svc.lock. */
+static inline void b2l_aud_bits(volatile uint8_t *p, uint32_t off, uint32_t mask, uint32_t value)
+{
+    b2l_aud_wr(p, off, (b2l_aud_rd(p, off) & ~mask) | value);
+}
+static inline void b2l_aud_qch_bits(volatile uint8_t *x, uint32_t mask, uint32_t value)
+{
+    b2l_aud_wr(x, B2L_AUD_X_QCH_DISABLE, (b2l_aud_rd(x, B2L_AUD_X_QCH_DISABLE) & ~mask) | value);
+}
 static inline unsigned b2l_aud_pin_fn(uint32_t con, unsigned pin) { return (con >> (pin * 4)) & 0xfu; }
 
 /* Bank: CON, DAT, PUD, DRV.  Returns CON and DAT for the verdict. */

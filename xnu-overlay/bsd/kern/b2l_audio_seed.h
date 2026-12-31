@@ -18,6 +18,51 @@
 extern uint32_t b2l_audio_sink(const int16_t *frames, uint32_t count);   /* B2LAudio.h */
 extern void b2l_audio_volume_set(uint32_t below, uint32_t muted);
 
+/* 3. /dev/hakios-mic (B2LMic.h): the phone's microphones, mono s16 at 48 kHz. The audio plug-in's "Codec" input
+ *    opens it and reads without waiting; what is not there yet it fills with silence. Opening switches the
+ *    microphone on, the last close switches it off again. */
+extern int b2l_mic_prepare(void);
+extern int b2l_mic_open(uint32_t kind);
+extern void b2l_mic_close(uint32_t kind);
+extern uint32_t b2l_mic_ready(uint32_t want, uint32_t kind);
+extern uint32_t b2l_mic_take(int16_t *out, uint32_t n, uint32_t kind);
+
+static int
+b2l_hmic_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+{
+	if (flags & FWRITE) return EPERM;
+	return b2l_mic_open(0);
+}
+static int
+b2l_hmic_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	b2l_mic_close(0);
+	return 0;
+}
+static int
+b2l_hmic_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	int16_t in[2 * 128], out[128];     /* b2l_mic_take(): left the main microphone, right the top one */
+	const user_ssize_t room = uio_resid(uio) / 2;
+	uint32_t left = b2l_mic_ready(room > 4096 ? 4096u : (uint32_t)room, 0);
+	while (left > 0) {
+		const uint32_t got = b2l_mic_take(in, left < 128 ? left : 128, 0);
+		if (got == 0) break;            /* switched off meanwhile */
+		for (uint32_t i = 0; i < got; ++i) out[i] = in[2 * i];
+		const int e = uiomove((caddr_t)out, (int)(got * 2), uio);
+		if (e) return e;
+		left -= got;
+	}
+	return 0;
+}
+static const struct cdevsw b2l_hmic_cdevsw = {
+	.d_open = b2l_hmic_open, .d_close = b2l_hmic_close, .d_read = b2l_hmic_read,
+	.d_write = eno_rdwrt, .d_ioctl = eno_ioctl, .d_stop = eno_stop,
+	.d_reset = eno_reset, .d_ttys = NULL, .d_select = eno_select,
+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_reserved_1 = eno_getc,
+	.d_reserved_2 = eno_putc, .d_type = 0,
+};
+
 struct b2l_haud_volume { uint32_t below, muted; };
 #define B2L_HAUD_SET_VOLUME _IOW('r', 1, struct b2l_haud_volume)
 #define B2L_HAUD_LOG        _IOW('r', 2, char[200])
@@ -96,5 +141,12 @@ b2l_audio_seed(vfs_context_t ctx)
 	if (!e) e = b2l_apps_directory(B2L_HAUD_DRV "/." B2L_HAUD_V, ctx);
 	printf("B2L AUDIO: ios-seed /dev/hakios-audio major=%d node=%d plug-in %s older-moved-aside=%d publication error=%d\n",
 	    major, node != NULL, B2L_HAUD_V, moved, e);
+	if (b2l_mic_prepare()) {
+		int mmajor = cdevsw_add(-1, &b2l_hmic_cdevsw);
+		void *mnode = mmajor < 0 ? NULL : devfs_make_node(makedev(mmajor, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic");
+		printf("B2L AUDIO: ios-seed /dev/hakios-mic major=%d node=%d: off until iOS listens\n", mmajor, mnode != NULL);
+	} else {
+		printf("B2L AUDIO: /dev/hakios-mic not created (b2l_mic_prepare failed)\n");
+	}
 }
 #endif

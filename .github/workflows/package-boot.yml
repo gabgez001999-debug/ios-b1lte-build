@@ -73,7 +73,7 @@ jobs:
         id: uefi
         run: |
           set -euo pipefail
-          RUNS="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build-uefi.yml/runs?branch=beyond2lte-port&status=success&per_page=20")"
+          RUNS="$(gh api "repos/pufferIV/ios-b1lte-build/actions/workflows/build-uefi.yml/runs?branch=beyond2lte-port&status=success&per_page=20")"
           MATCH="$(jq -c '[.workflow_runs[] | select(.conclusion == "success")] | first // empty' <<< "$RUNS")"
           [[ -n "$MATCH" ]] || { echo "No successful UEFI build found" >&2; exit 1; }
           RUN_ID="$(jq -r '.id' <<< "$MATCH")"
@@ -82,7 +82,7 @@ jobs:
           echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
           echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/uefi"
-          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name b2l-uefi-firmware --dir "$RUNNER_TEMP/uefi"
+          gh run download "$RUN_ID" --repo pufferIV/ios-b1lte-build --name b2l-uefi-firmware --dir "$RUNNER_TEMP/uefi"
           test -s "$RUNNER_TEMP/uefi/beyond2lte-uefi.fd"
           test -s "$RUNNER_TEMP/uefi/XnuLoader.efi"
           test -s "$RUNNER_TEMP/uefi/manifest.json"

@@ -87,7 +87,7 @@ jobs:
 
           mkdir -p "$RUNNER_TEMP/kdk"
           gh release download kdk-26.5-25F71 \
-            --repo "$GITHUB_REPOSITORY" \
+            --repo pufferIV/ios-b1lte-build \
             --pattern "Kernel_Debug_Kit_26.5_build_25F71.dmg" \
             --dir "$RUNNER_TEMP/kdk"
 
