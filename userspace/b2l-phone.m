@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // Phone bridge, stage 3: the original Phone app and the original call screen, over Wi-Fi, through the Fake Carrier server.
 //
-// One library, three processes (inserted by b2l_exec_graphics_diag.h):
+// One library, five processes (inserted by b2l_exec_graphics_diag.h):
 //   MobilePhone   - the green button, Recents and Contacts end in b2l_forward(): the number goes to SpringBoard.
 //   SpringBoard   - holds the connection to the server, so the phone rings on every screen; plays and records; shows signal
 //                   bars and the carrier's name while the server is reached, and none otherwise.
 //   callservicesd - iOS's call service. A call source named com.apple.coretelephony is added to it, the name real cellular
 //                   calls have: iOS then draws its own call screen (InCallService), rings and keeps the call list.
+//   InCallService - iOS's call screen. MobileSMS - Messages. Both only: no endless wait for imagent (absent_init).
 // SpringBoard and callservicesd talk by Darwin notifications (tell/hear).
 // Audio: 16 kHz mono mu-law, 40 ms a frame, over the WebSocket. The microphone is read from /dev/hakios-mic.
 // This is not a telephone network: emergency numbers cannot be reached, and the phone says so.
@@ -116,6 +117,51 @@ static void hear(const char *what, dispatch_queue_t queue, void (^then)(uint64_t
     if (e) plog(@"hear %s: error %u", what, e);
 }
 
+#pragma mark - imagent and ringing, in the apps
+
+/* The kernel refuses to start imagent (iMessage; b2l_exec_block_loops). launchd still knows the service, so a message to it is
+ * never answered, and InCallService, MobilePhone and MobileSMS stand still on their main thread: no call screen. A name that
+ * launchd does not know ends such a connection at once, with an error these apps are made to handle.
+ * void *: an init method consumes self and returns it owned, which ARC would get wrong here. */
+static void *(*o_mach)(void *, SEL, void *, NSUInteger);
+static void *h_mach(void *self, SEL _cmd, void *name, NSUInteger options)
+{
+    static NSString *const absent = @"dev.b2l.absent";
+    if (name && [(__bridge NSString *)name hasPrefix:@"com.apple.imagent"]) {
+        static _Atomic int tries;
+        int n = atomic_fetch_add(&tries, 1);
+        if (n < 3 || n % 100 == 0) plog(@"imagent: connection %d refused", n + 1);
+        if (n > 20 && !pthread_main_np()) usleep(300000);     /* should something try again without a pause */
+        name = (__bridge void *)absent;
+    }
+    return o_mach(self, _cmd, name, options);
+}
+
+/* Tells SpringBoard whether iOS rings by itself (SpringBoard rings if it does not). */
+static BOOL (*o_play)(id, SEL, id, id);
+static BOOL h_play(id self, SEL _cmd, void (^done)(NSInteger, NSError *), id queue)
+{
+    NSInteger type = ((NSInteger (*)(id, SEL))objc_msgSend)(self, sel_registerName("type"));
+    if (type != 1 /* incoming call */) return o_play(self, _cmd, done, queue);
+    BOOL ok = o_play(self, _cmd, ^(NSInteger how, NSError *error) {
+        plog(@"ring: iOS's ringtone ended (%ld) %@", (long)how, error ?: @"");
+        if (error) tell("rings", 0);
+        if (done) done(how, error);
+    }, queue);
+    plog(@"ring: iOS plays its ringtone: %d", ok);
+    tell("rings", ok);
+    return ok;
+}
+
+static void absent_init(void)
+{
+    if (!o_mach) o_mach = (void *(*)(void *, SEL, void *, NSUInteger))hook("NSXPCConnection", "initWithMachServiceName:options:", (IMP)h_mach);
+}
+static void ring_init(void)
+{
+    if (!o_play && objc_getClass("TLAlert")) o_play = (BOOL (*)(id, SEL, id, id))hook("TLAlert", "playWithCompletionHandler:targetQueue:", (IMP)h_play);
+}
+
 #pragma mark - MobilePhone
 
 static void b2l_forward(NSString *raw, const char *from)
@@ -205,6 +251,7 @@ static void phone_hooks(void)
 static void phone_init(void)
 {
     plog(@"loaded in MobilePhone");
+    absent_init();
     phone_hooks();
     dispatch_async(dispatch_get_main_queue(), ^{ phone_hooks(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ phone_hooks(); });
@@ -429,7 +476,7 @@ static void net_refresh(void)
     @try {
         id manager = get(objc_getClass("SBTelephonyManager"), "sharedTelephonyManager");
         id provider = get(manager, "telephonyStateProvider");
-        id bar = get(objc_getClass("SBStatusBarStateAggregator"), "sharedInstance");
+        id bar = get(UIApplication.sharedApplication, "statusBarStateAggregator");
         id data = get(bar, "telephonyDataProvider");
         SEL changed = sel_registerName("subscriptionInfoDidChangeForStateProvider:slot:");
         for (id observer in @[data ?: NSNull.null, manager ?: NSNull.null])
@@ -470,6 +517,8 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
     call_t _call;
     NSUInteger _announcement, _serial;  /* a call's timers check that they still belong to it */
     BOOL _shown;                        /* the call service has this call on the screen */
+    BOOL _iosRings;                     /* iOS plays its own ringtone for it */
+    AVAudioPlayer *_ringer;             /* ours, should iOS not ring */
     UIWindow *_bannerWindow;
     NSTimer *_clock;
 }
@@ -495,6 +544,7 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
     dispatch_queue_t main = dispatch_get_main_queue();
     hear("start", main, ^(uint64_t v) { [weak dial:unpack(v) shown:YES]; });
     hear("shown", main, ^(uint64_t v) { [weak callShown:v != 0]; });
+    hear("rings", main, ^(uint64_t v) { [weak iosRings:v != 0]; });
     hear("answer", main, ^(uint64_t v) { (void)v; [weak answered]; });
     hear("hangup", main, ^(uint64_t v) { (void)v; [weak hungUp]; });
     hear("mute", main, ^(uint64_t v) { atomic_store(&au.muted, v != 0); plog(@"call: mute %llu", v); });
@@ -721,7 +771,7 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
     _serial++;
     _callId = call[@"id"]; _peer = call[@"from"]; _typed = @""; _early = nil;
     _call = CALL_IN;
-    _shown = NO;
+    _shown = _iosRings = NO;
     [self show:"in"];
     [self after:35 call:^{ if (self->_call == CALL_IN) { [self answer:NO]; [self over:END_UNANSWERED text:nil sound:nil]; } }];
 }
@@ -732,9 +782,9 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
     uint64_t n = pack(_peer);
     wake_call_service();
     tell(what, n);
-    for (int s = 2; s < 10; s += 3)
+    for (int s = 3; s < 15; s += 4)
         [self after:s call:^{ if (!self->_shown) { plog(@"call: the call service has not answered, once more"); tell(what, n); } }];
-    [self after:11 call:^{
+    [self after:16 call:^{
         if (self->_shown) return;
         plog(@"call: iOS did not show the call");
         if (self->_call == CALL_IN) [self answer:NO]; else [self endOnServer];
@@ -744,11 +794,46 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
 - (void)callShown:(BOOL)ok
 {
     plog(@"call: iOS %s", ok ? "shows it" : "refused it");
-    if (ok) { _shown = YES; return; }
+    if (ok) {
+        if (!_shown && _call == CALL_IN) [self after:2.5 call:^{ if (!self->_iosRings) [self ring]; }];
+        _shown = YES;
+        return;
+    }
     if (_call == CALL_NONE || _call == CALL_OVER) return;
     if (_call == CALL_IN) [self answer:NO]; else [self endOnServer];
     [self over:END_FAILED text:nil sound:nil];
 }
+
+- (void)iosRings:(BOOL)yes
+{
+    _iosRings = yes;
+    if (yes) [self ringStop]; else [self ring];
+}
+/* The ringtone chosen in Settings, or iOS's usual one, until the call is answered or over. */
+- (void)ring
+{
+    if (_call != CALL_IN || _ringer) return;
+    NSString *file = nil;
+    @try {
+        id tones = get(objc_getClass("TLToneManager"), "sharedToneManager");
+        SEL which = sel_registerName("currentToneIdentifierForAlertType:"), where = sel_registerName("filePathForToneIdentifier:");
+        if ([tones respondsToSelector:which] && [tones respondsToSelector:where]) {
+            id tone = ((id (*)(id, SEL, NSInteger))objc_msgSend)(tones, which, 1);
+            if (tone) file = ((id (*)(id, SEL, id))objc_msgSend)(tones, where, tone);
+        }
+    } @catch (NSException *e) { plog(@"ring: %@", e.reason); }
+    NSError *error = nil;
+    for (NSString *f in @[file ?: @"", @"/Library/Ringtones/Reflection-EncoreInfinitum.m4r", @"/Library/Ringtones/Reflection.m4r"]) {
+        if (!f.length) continue;
+        _ringer = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:f] fileTypeHint:@"com.apple.m4a-audio" error:&error];
+        if (_ringer) break;
+    }
+    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:NULL];
+    [[AVAudioSession sharedInstance] setActive:YES error:NULL];
+    _ringer.numberOfLoops = -1;
+    plog(@"ring: iOS does not ring, own ringtone: %d %@", [_ringer play], error.localizedDescription ?: @"");
+}
+- (void)ringStop { [_ringer stop]; _ringer = nil; }
 
 - (void)update:(NSDictionary *)call
 {
@@ -759,6 +844,7 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
     plog(@"call: %@", s);
     if ([s isEqual:@"connected"] && (_call == CALL_OUT || _call == CALL_IN)) {
         _call = CALL_TALK;
+        [self ringStop];
         audio_start();
         [self talkStarted];
         NSURLSessionWebSocketTask *ws = _ws;
@@ -824,6 +910,7 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
     if (_call == CALL_NONE || _call == CALL_OVER) return;
     _call = CALL_OVER;
     _serial++;
+    [self ringStop];
     [_clock invalidate]; _clock = nil;
     atomic_store(&au.tone, TONE_NONE);
     atomic_store(&au.mic_on, false);
@@ -836,6 +923,7 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
 {
     _serial++;
     [_clock invalidate]; _clock = nil;
+    [self ringStop];
     audio_stop();
     _call = CALL_NONE;
     NSString *sms = _pendingSMS;
@@ -844,7 +932,7 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
 }
 
 /* the buttons of iOS's call screen, by way of callservicesd */
-- (void)answered { if (_call == CALL_IN) [self answer:YES]; }
+- (void)answered { [self ringStop]; if (_call == CALL_IN) [self answer:YES]; }
 - (void)hungUp
 {
     plog(@"call: hung up on the phone");
@@ -1092,7 +1180,7 @@ static void csd_new(uint64_t number, BOOL out)
         }
         ((void (*)(id, SEL, id, id, id))objc_msgSend)(csd_provider, sel_registerName("reportNewIncomingCallWithUUID:update:completion:"), uuid, csd_update(number), ^(NSError *error) {
             dispatch_async(csd_q, ^{
-                if (error) plog(@"csd: iOS refused the call: %@", error);
+                if (error) plog(@"csd: iOS refused the call%s: %@", error.code == 3 ? " (Do Not Disturb is on)" : "", error);
                 if (csd_uuid != uuid) return;
                 if (error) { csd_forget(); tell("shown", 0); return; }
                 csd_accepted = YES;
@@ -1184,8 +1272,15 @@ static void h_set_manager(id self, SEL _cmd, id manager)
     });
 }
 
+/* How trustworthy is the caller: iOS asks six filters, one after the other, that cannot answer here; each takes 3 s, and the
+ * phone does not ring before. 4 = unknown, what iOS itself uses after an error. */
+static int32_t h_trust(id self, SEL _cmd, id update, id provider) { (void)self; (void)_cmd; (void)update; (void)provider; return 4; }
+
 static void csd_init(void)
 {
+    absent_init();
+    ring_init();
+    hook("CSDCommunicationTrustScoreDataProvider", "getTrustScoreFor:callProvider:", (IMP)h_trust);
     csd_q = dispatch_queue_create("dev.b2l.phone.calls", DISPATCH_QUEUE_SERIAL);
     o_set_manager = hook("CSDProviderCallDataSource", "setCallProviderManager:", (IMP)h_set_manager);
     o_launch = hook("CSDCallStateController", "_launchInCallApplicationForCall:withURL:", (IMP)h_launch);
@@ -1233,6 +1328,12 @@ __attribute__((constructor)) static void b2l_phone_init(void)
 {
     const char *me = getprogname();
     if (me && !strcmp(me, "MobilePhone")) phone_init();
+    else if (me && !strcmp(me, "InCallService")) {
+        plog(@"loaded in InCallService");
+        absent_init();
+        ring_init();
+        dispatch_async(dispatch_get_main_queue(), ^{ ring_init(); });
+    } else if (me && !strcmp(me, "MobileSMS")) { plog(@"loaded in MobileSMS"); absent_init(); }
     else if (me && !strcmp(me, "SpringBoard")) springboard_init();
     else if (me && !strcmp(me, "callservicesd")) { plog(@"loaded in callservicesd"); if (guard_ok()) csd_init(); }
 }

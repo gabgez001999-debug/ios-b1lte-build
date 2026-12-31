@@ -181,13 +181,16 @@ b2l_exec_glapp_inject(struct image_params *imgp, int pointer_size)
 	printf("B2L GLES APP: %s inserted (pid %d)\n", B2L_GLAPP_LIB, b2l_glapp_dyld_pid);
 	return 0;
 }
-/* Phone bridge (userspace/b2l-phone.m): b2l-phone-v3.dylib in MobilePhone.app (the original iOS Phone app) and in
- * callservicesd (iOS's call service, which shows the original call screen), by DYLD_INSERT_LIBRARIES; AMFI's dyld policy answers for this pid (b2l_amfi_constraint.h).
+/* Phone bridge (userspace/b2l-phone.m): b2l-phone-v4.dylib in MobilePhone.app (the original iOS Phone app), in
+ * callservicesd (iOS's call service), InCallService (its call screen) and MobileSMS (the last two and MobilePhone wait for
+ * ever for imagent, which b2l_exec_block_loops refuses; the library makes that wait end), by DYLD_INSERT_LIBRARIES; AMFI's dyld policy answers for this pid (b2l_amfi_constraint.h).
  * Kill switch: boot-arg b2l_phone_inject=0. */
-#define B2L_PHONE_HOST "/MobilePhone.app/MobilePhone"
-#define B2L_CSD_PATH "/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd"
-#define B2L_PHONE_LIB "/usr/local/lib/b2l-phone-v3.dylib"
-int b2l_phone_dyld_pid = -1, b2l_csd_dyld_pid = -1;
+static const char *const b2l_phone_hosts[] = { "/MobilePhone.app/MobilePhone", "/PrivateFrameworks/TelephonyUtilities.framework/callservicesd",
+	"/Applications/InCallService.app/InCallService", "/MobileSMS.app/MobileSMS" };
+#define B2L_PHONE_HOSTS (sizeof(b2l_phone_hosts) / sizeof(b2l_phone_hosts[0]))
+#define B2L_PHONE_LIB "/usr/local/lib/b2l-phone-v4.dylib"
+int b2l_phone_dyld_pids[4] = { -1, -1, -1, -1 };      /* one for each host */
+_Static_assert(sizeof(b2l_phone_dyld_pids) / sizeof(int) == B2L_PHONE_HOSTS, "one pid for each host");
 static int
 b2l_exec_phone_inject(struct image_params *imgp, int pointer_size)
 {
@@ -196,14 +199,18 @@ b2l_exec_phone_inject(struct image_params *imgp, int pointer_size)
 	PE_parse_boot_argn("b2l_phone_inject", &enabled, sizeof(enabled));
 	if (!enabled || (pointer_size != 4 && pointer_size != 8)) return 0;
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
-	size_t pl = strlen(path), hl = strlen(B2L_PHONE_HOST);
-	int csd = !strcmp(path, B2L_CSD_PATH);
-	if (!csd && (pl < hl || strcmp(path + pl - hl, B2L_PHONE_HOST))) return 0;
+	size_t pl = strlen(path);
+	unsigned host = 0;
+	for (; host < B2L_PHONE_HOSTS; host++) {
+		size_t hl = strlen(b2l_phone_hosts[host]);
+		if (pl >= hl && !strcmp(path + pl - hl, b2l_phone_hosts[host])) break;
+	}
+	if (host == B2L_PHONE_HOSTS) return 0;
 	vnode_t lib = NULLVP;
 	if (vnode_lookup(B2L_PHONE_LIB, 0, &lib, vfs_context_kernel())) { printf("B2L PHONE: %s absent\n", B2L_PHONE_LIB); return 0; }
 	vnode_put(lib);
 	int pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
-	if (csd) b2l_csd_dyld_pid = pid; else b2l_phone_dyld_pid = pid;
+	b2l_phone_dyld_pids[host] = pid;
 	if (b2l_exec_env_has(imgp, "DYLD_INSERT_LIBRARIES=", sizeof("DYLD_INSERT_LIBRARIES=") - 1)) return 0;
 	size_t len = sizeof(setting);
 	if (imgp->ip_argspace < (int)(len + 3 * pointer_size) || imgp->ip_strspace < (int)len) return 0;
@@ -211,7 +218,7 @@ b2l_exec_phone_inject(struct image_params *imgp, int pointer_size)
 	if (error) return error;
 	imgp->ip_argspace -= pointer_size;
 	imgp->ip_envc++;
-	printf("B2L PHONE: %s inserted (pid %d)\n", B2L_PHONE_LIB, pid);
+	printf("B2L PHONE: %s inserted in %s (pid %d)\n", B2L_PHONE_LIB, path, pid);
 	return 0;
 }
 static int

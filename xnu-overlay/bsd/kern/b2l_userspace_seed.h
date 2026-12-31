@@ -270,11 +270,16 @@ static void b2l_userspace_before_init(void)
     {
         int ph=1;PE_parse_boot_argn("b2l_phone_inject",&ph,sizeof(ph));
         int e=ph?b2l_apps_directory("/usr/local/lib",ctx):0;
-        if(ph&&!e)e=b2l_apps_publish("/usr/local/lib/b2l-phone-v3.dylib","/usr/local/lib/.b2l-phone-v3.dylib",b2l_phone_dylib,sizeof(b2l_phone_dylib),0755,ctx);
+        if(ph&&!e)e=b2l_apps_publish("/usr/local/lib/b2l-phone-v4.dylib","/usr/local/lib/.b2l-phone-v4.dylib",b2l_phone_dylib,sizeof(b2l_phone_dylib),0755,ctx);
         printf("B2L PHONE: dylib publication error=%d\n",e);
     }
     b2l_cc_layout_reset(ctx);
     b2l_ext_reset(ctx);   /* B1L-0249 */
+    {   /* Two stored icons are empty and iOS never draws a stored icon again: the store is put aside once (renamed, not deleted). */
+#define B2L_ICONS "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/"
+        int r=b2l_layout_move(B2L_ICONS "com.apple.IconsCache/AC524191-3C64-3264-8E2B-4CC591996336",B2L_ICONS "b2l-icons-before-v23",ctx);
+        printf("B2L ICONS: store %s\n",r==0?"put aside":r==1?"kept":"error");
+    }
     b2l_wp_default(ctx);
     b2l_gl_publish(ctx);
     b2l_metal_publish(ctx);
