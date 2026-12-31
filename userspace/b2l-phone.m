@@ -65,9 +65,7 @@ static NSString *digits_of(NSString *text)
 
 static NSString *pretty(NSString *n)
 {
-    if (n.length != 15) return n ?: @"";
-    return [NSString stringWithFormat:@"%@ %@ %@ %@", [n substringToIndex:3], [n substringWithRange:NSMakeRange(3, 4)],
-            [n substringWithRange:NSMakeRange(7, 4)], [n substringFromIndex:11]];
+    return n.length == 8 ? [NSString stringWithFormat:@"%@ %@", [n substringToIndex:4], [n substringFromIndex:4]] : n ?: @"";
 }
 
 /* Replaces a method and hands back the old one; a missing class or method is only logged. */
@@ -436,7 +434,7 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
 @implementation B2LCarrier {
     NSURLSession *_session;
     NSURLSessionWebSocketTask *_ws;
-    NSString *_pendingSMS, *_number, *_lastSMS, *_callId, *_peer, *_typed;
+    NSString *_pendingSMS, *_number /* 8 digits */, *_token /* this device's key for it */, *_lastSMS, *_callId, *_peer, *_typed;
     NSDictionary *_early;
     BOOL _open, _active, _connecting;
     int _retry;
@@ -454,6 +452,8 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
 {
     NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:STATE_FILE];
     _number = saved[@"number"];
+    _token = saved[@"token"];
+    if (!_token) _number = nil;
     _lastSMS = saved[@"sms"];
     NSURLSessionConfiguration *c = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     c.timeoutIntervalForRequest = 15;
@@ -475,6 +475,7 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
 {
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     if (_number) d[@"number"] = _number;
+    if (_token) d[@"token"] = _token;
     if (_lastSMS) d[@"sms"] = _lastSMS;
     [d writeToFile:STATE_FILE atomically:YES];
 }
@@ -485,6 +486,7 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[SERVER stringByAppendingString:path]]];
     r.HTTPMethod = @"POST";
     [r setValue:@"application/json" forHTTPHeaderField:@"content-type"];
+    if (_token) [r setValue:_token forHTTPHeaderField:@"x-token"];
     r.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
     [[_session dataTaskWithRequest:r completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
@@ -503,6 +505,7 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
         NSDictionary *user = json[@"user"];
         if (status == 200 && user) {
             self->_number = user[@"number"];
+            if ([json[@"token"] isKindOfClass:[NSString class]]) self->_token = json[@"token"];
             self->_active = [user[@"active"] boolValue];
             for (NSDictionary *m in json[@"messages"])
                 if ([m[@"from"] isEqual:SERVICE] && [m[@"kind"] isEqual:@"sms"] && [m[@"text"] containsString:@"15 digit"]) {
@@ -512,11 +515,11 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
                 }
             [self save];
             NSString *url = [NSString stringWithFormat:@"%@/ws?number=%@&client=ios", [SERVER stringByReplacingOccurrencesOfString:@"https" withString:@"wss"], self->_number];
-            self->_ws = [self->_session webSocketTaskWithURL:[NSURL URLWithString:url]];
+            self->_ws = [self->_session webSocketTaskWithURL:[NSURL URLWithString:url] protocols:@[@"fake-carrier", self->_token ?: @""]];
             [self->_ws resume];
             [self receive:self->_ws];
-        } else if (status == 404 && self->_number) {
-            self->_number = nil;        /* the server does not know the number any more: take a new one */
+        } else if ((status == 404 || status == 401) && self->_number) {
+            self->_number = self->_token = nil;        /* the server does not know the number any more: take a new one */
             self->_connecting = NO;
             [self connect];
         } else [self lost];
