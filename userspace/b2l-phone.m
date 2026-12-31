@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// Phone bridge, stage 2: the original Phone app calls over Wi-Fi through the Fake Carrier server.
+// Phone bridge, stage 3: the original Phone app and the original call screen, over Wi-Fi, through the Fake Carrier server.
 //
-// One library, two processes (inserted by b2l_exec_graphics_diag.h):
-//   MobilePhone  - the green button, Recents and Contacts end in b2l_forward(): the number goes to SpringBoard.
-//   SpringBoard  - holds the connection to the server, so the phone rings on every screen; draws the call screen; plays and
-//                  records; shows signal bars and the carrier's name while the server is reached, and none otherwise.
-// Audio: 16 kHz mono mu-law, 40 ms a frame, over the WebSocket. The microphone is read from /dev/hakios-mic (B2LMic.h).
+// One library, three processes (inserted by b2l_exec_graphics_diag.h):
+//   MobilePhone   - the green button, Recents and Contacts end in b2l_forward(): the number goes to SpringBoard.
+//   SpringBoard   - holds the connection to the server, so the phone rings on every screen; plays and records; shows signal
+//                   bars and the carrier's name while the server is reached, and none otherwise.
+//   callservicesd - iOS's call service. A call source named com.apple.coretelephony is added to it, the name real cellular
+//                   calls have: iOS then draws its own call screen (InCallService), rings and keeps the call list.
+// SpringBoard and callservicesd talk by Darwin notifications (tell/hear).
+// Audio: 16 kHz mono mu-law, 40 ms a frame, over the WebSocket. The microphone is read from /dev/hakios-mic.
 // This is not a telephone network: emergency numbers cannot be reached, and the phone says so.
 // Kill switch: boot-arg b2l_phone_inject=0. Log: /private/var/mobile/Library/Logs/b2l-phone.log
 #import <UIKit/UIKit.h>
@@ -14,6 +17,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -30,7 +34,7 @@
 #define SERVICE @"444"
 #define DIAL_FILE @"/private/var/mobile/Library/b2l-phone-dial.txt"
 #define STATE_FILE @"/private/var/mobile/Library/Preferences/dev.b2l.phone.plist"
-#define GUARD_FILE "/private/var/mobile/Library/b2l-phone-starting"
+#define GUARD_FILE "/private/var/mobile/Library/b2l-phone-starting-%s"
 #define DIAL_NOTE "dev.b2l.phone.dial"
 
 static void plog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
@@ -63,9 +67,12 @@ static NSString *digits_of(NSString *text)
     return out;
 }
 
-static NSString *pretty(NSString *n)
+/* A number as one 64-bit value; the leading 1 keeps zeros at the start. */
+static uint64_t pack(NSString *digits) { return digits.length < 19 ? strtoull([@"1" stringByAppendingString:digits].UTF8String, NULL, 10) : 0; }
+static NSString *unpack(uint64_t v)
 {
-    return n.length == 8 ? [NSString stringWithFormat:@"%@ %@", [n substringToIndex:4], [n substringFromIndex:4]] : n ?: @"";
+    NSString *t = [NSString stringWithFormat:@"%llu", v];
+    return v ? [t substringFromIndex:1] : @"";
 }
 
 /* Replaces a method and hands back the old one; a missing class or method is only logged. */
@@ -79,6 +86,33 @@ static IMP hook(const char *cls, const char *sel, IMP replacement)
     if (!class_addMethod(c, method_getName(m), replacement, method_getTypeEncoding(m))) method_setImplementation(m, replacement);
     plog(@"hook set: -[%s %s] %s", cls, sel, method_getTypeEncoding(m) ?: "?");
     return old;
+}
+
+/* One Darwin notification for each kind of message, with a 64-bit value (a number, or 0/1) as its state. */
+static void tell(const char *what, uint64_t value)
+{
+    static NSMutableDictionary<NSString *, NSNumber *> *tokens;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    NSString *name = [NSString stringWithFormat:@"dev.b2l.phone.%s", what];
+    pthread_mutex_lock(&lock);
+    if (!tokens) tokens = [NSMutableDictionary dictionary];
+    int token = -1;
+    if (tokens[name]) token = tokens[name].intValue;
+    else if (!notify_register_check(name.UTF8String, &token)) tokens[name] = @(token);
+    pthread_mutex_unlock(&lock);
+    uint32_t e = notify_set_state(token, value) | notify_post(name.UTF8String);
+    if (e) plog(@"tell %s: error %u", what, e);
+}
+static void hear(const char *what, dispatch_queue_t queue, void (^then)(uint64_t value))
+{
+    int token;
+    NSString *name = [NSString stringWithFormat:@"dev.b2l.phone.%s", what];
+    uint32_t e = notify_register_dispatch(name.UTF8String, &token, queue, ^(int t) {
+        uint64_t value = 0;
+        notify_get_state(t, &value);
+        then(value);
+    });
+    if (e) plog(@"hear %s: error %u", what, e);
 }
 
 #pragma mark - MobilePhone
@@ -196,7 +230,7 @@ static int16_t ulaw_decode(uint8_t b)
     return (int16_t)(u & 0x80 ? -v : v);
 }
 
-typedef enum { TONE_NONE, TONE_RINGBACK, TONE_INCOMING } tone_t;
+typedef enum { TONE_NONE, TONE_RINGBACK } tone_t;
 
 static struct {
     os_unfair_lock lock;
@@ -224,12 +258,8 @@ static void audio_put(const uint8_t *data, size_t n, bool whole)
 static int16_t tone_sample(int tone, uint64_t t)
 {
     double s = (double)t / RATE;
-    if (tone == TONE_RINGBACK) return fmod(s, 5.0) < 1.0 ? (int16_t)(5000 * sin(2 * M_PI * 425 * s)) : 0;
-    double p = fmod(s, 3.0);
-    if (p > 1.2) return 0;
-    static const double notes[] = { 659.3, 784.0, 987.8, 784.0 };
-    double q = fmod(p, 0.15);
-    return (int16_t)(9000 * exp(-q * 9) * sin(2 * M_PI * notes[(int)(p / 0.15) % 4] * s));
+    (void)tone;
+    return fmod(s, 5.0) < 1.0 ? (int16_t)(5000 * sin(2 * M_PI * 425 * s)) : 0;
 }
 
 static void audio_fill(void *ctx, AudioQueueRef queue, AudioQueueBufferRef buffer)
@@ -260,7 +290,7 @@ static void audio_start(void)
 {
     if (au.queue) return;
     NSError *error = nil;
-    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&error];
+    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:&error];
     [[AVAudioSession sharedInstance] setActive:YES error:&error];
     AudioStreamBasicDescription f = {
         .mSampleRate = RATE, .mFormatID = kAudioFormatLinearPCM,
@@ -281,6 +311,21 @@ static void audio_start(void)
     e = AudioQueueStart(q, NULL);
     plog(@"audio: started (%d) session %@", (int)e, error ?: @"ok");
     au.queue = q;
+}
+
+/* Once a second during a call: iOS's call service activates an audio session of its own, which can stop this queue. */
+static void audio_watch(void)
+{
+    static uint32_t before;
+    uint32_t now = atomic_load(&au.played);
+    if (au.queue && now == before) {
+        NSError *error = nil;
+        BOOL ok = [[AVAudioSession sharedInstance] setActive:YES error:&error];
+        OSStatus e = AudioQueueStart(au.queue, NULL);
+        static int said;
+        if (said++ < 20) plog(@"audio: was stopped, start again: session %d %@, queue %d", ok, error.localizedDescription ?: @"", (int)e);
+    }
+    before = now;
 }
 
 static void audio_stop(void)
@@ -343,38 +388,21 @@ static void mic_start(void (^send)(NSData *))
 
 #pragma mark - Signal bars and carrier name
 
+/* SpringBoard's own STTelephonyStateProvider answers for slot 1 while the server is reached. The status bar shows bars and a name
+ * only if that provider also says the radio works, and only after its data was published again (net_refresh). */
 static _Atomic bool net_up;
-static __weak id net_provider;
-static IMP o_info, o_sim, o_info_sb;
-static unsigned long long reg_home = 2;
+static IMP o_info, o_sim, o_radio, o_cellular;
+#define REGISTERED 2        /* STTelephonyStatusDomainDataProvider: 0 none, 1 searching, 2 registered */
 
-/* The names of the status values are private; the object describes itself, so ask it which value is "registered at home". */
-static void learn_status_values(void)
+static id h_info(id self, SEL _cmd, NSInteger slot)
 {
-    Class c = objc_getClass("STMutableTelephonySubscriptionInfo");
-    if (!c) { plog(@"net: no STMutableTelephonySubscriptionInfo"); return; }
-    for (unsigned long long v = 0; v < 6; v++) {
-        @try {
-            id info = [[c alloc] init];
-            [info setValue:@(v) forKey:@"registrationStatus"];
-            NSString *d = [[info description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-            plog(@"net: registrationStatus %llu: %@", v, d);
-            NSString *l = d.lowercaseString;
-            if ([l containsString:@"home"]) reg_home = v;
-        } @catch (NSException *e) { plog(@"net: value %llu: %@", v, e.reason); }
-    }
-    plog(@"net: using registrationStatus %llu", reg_home);
-}
-
-static id fake_info(id real)
-{
-    if (!atomic_load(&net_up)) return real;
-    Class c = objc_getClass("STMutableTelephonySubscriptionInfo");
-    id info = real ? [real mutableCopy] : [[c alloc] init];
+    id real = ((id (*)(id, SEL, NSInteger))o_info)(self, _cmd, slot);
+    if (slot != 1 || !atomic_load(&net_up)) return real;
+    id info = real ? [real mutableCopy] : [[objc_getClass("STMutableTelephonySubscriptionInfo") alloc] init];
     NSDictionary *values = @{
-        @"SIMStatus": @"kCTSIMSupportSIMStatusReady", @"operatorName": @"Fake Carrier",
-        @"registrationStatus": @(reg_home), @"cellularRegistrationStatus": @(reg_home),
-        @"signalStrengthBars": @4, @"maxSignalStrengthBars": @4, @"hiddenSIM": @NO,
+        @"SIMStatus": @"kCTSIMSupportSIMStatusReady", @"operatorName": @"Fake Carrier", @"identifier": @"dev.b2l.phone",
+        @"registrationStatus": @REGISTERED, @"cellularRegistrationStatus": @REGISTERED,
+        @"signalStrengthBars": @4, @"maxSignalStrengthBars": @4, @"hiddenSIM": @NO, @"bootstrap": @NO,
     };
     for (NSString *key in values) {
         @try { [info setValue:values[key] forKey:key]; }
@@ -382,41 +410,34 @@ static id fake_info(id real)
     }
     return info;
 }
-static id h_info(id self, SEL _cmd, NSInteger slot)
-{
-    id real = ((id (*)(id, SEL, NSInteger))o_info)(self, _cmd, slot);
-    net_provider = self;
-    return slot == 1 ? fake_info(real) : real;
-}
 static BOOL h_sim(id self, SEL _cmd, NSInteger slot)
 {
-    if (slot == 1 && atomic_load(&net_up)) return YES;
-    return ((BOOL (*)(id, SEL, NSInteger))o_sim)(self, _cmd, slot);
+    return (slot == 1 && atomic_load(&net_up)) || ((BOOL (*)(id, SEL, NSInteger))o_sim)(self, _cmd, slot);
 }
-static id h_info_sb(id self, SEL _cmd)
+static BOOL h_radio(id self, SEL _cmd) { return atomic_load(&net_up) || ((BOOL (*)(id, SEL))o_radio)(self, _cmd); }
+static BOOL h_cellular(id self, SEL _cmd) { return atomic_load(&net_up) || ((BOOL (*)(id, SEL))o_cellular)(self, _cmd); }
+
+static id get(id object, const char *name)
 {
-    id real = ((id (*)(id, SEL))o_info_sb)(self, _cmd);
-    if (atomic_load(&net_up) && [[real valueForKey:@"signalStrengthBars"] intValue] == 4) return real;
-    return fake_info(real);
+    SEL s = sel_registerName(name);
+    return [object respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(object, s) : nil;
 }
 
 static void net_refresh(void)
 {
     @try {
-        id manager = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("SBTelephonyManager"), sel_registerName("sharedTelephonyManager"));
+        id manager = get(objc_getClass("SBTelephonyManager"), "sharedTelephonyManager");
+        id provider = get(manager, "telephonyStateProvider");
+        id bar = get(objc_getClass("SBStatusBarStateAggregator"), "sharedInstance");
+        id data = get(bar, "telephonyDataProvider");
         SEL changed = sel_registerName("subscriptionInfoDidChangeForStateProvider:slot:");
-        id provider = net_provider;
-        if (provider && [manager respondsToSelector:changed]) ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(manager, changed, provider, 1);
-        Class agg = objc_getClass("SBStatusBarStateAggregator");
-        SEL shared = sel_registerName("sharedInstance");
-        if ([agg respondsToSelector:shared]) {
-            id a = ((id (*)(id, SEL))objc_msgSend)(agg, shared);
-            for (NSString *name in @[@"_updateServiceItem", @"_updateSignalStrengthItem", @"_updateDataNetworkItem"]) {
-                SEL s = NSSelectorFromString(name);
-                if ([a respondsToSelector:s]) ((void (*)(id, SEL))objc_msgSend)(a, s);
-            }
-        }
-        plog(@"net: shown %s (manager %d provider %d)", atomic_load(&net_up) ? "UP" : "none", manager != nil, provider != nil);
+        for (id observer in @[data ?: NSNull.null, manager ?: NSNull.null])
+            if ([observer respondsToSelector:changed]) ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(observer, changed, provider, 1);
+        plog(@"net: %s (manager %d provider %d bar %d data %d)", atomic_load(&net_up) ? "UP" : "none", manager != nil, provider != nil, bar != nil, data != nil);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            @try { plog(@"net: iOS now has %@", [[[get(bar, "telephonyDomain") valueForKeyPath:@"data"] description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "]); }
+            @catch (NSException *e) { plog(@"net: %@", e.reason); }
+        });
     } @catch (NSException *e) { plog(@"net: refresh %@", e.reason); }
 }
 static void net_set(BOOL up)
@@ -424,9 +445,16 @@ static void net_set(BOOL up)
     if (atomic_exchange(&net_up, up) != up) net_refresh();
 }
 
-#pragma mark - SpringBoard: connection, calls, screen
+/* The first request to iOS's call service starts it, should it not run. */
+static void wake_call_service(void)
+{
+    if (!get(get(objc_getClass("TUCallCenter"), "sharedInstance"), "currentCalls")) plog(@"call: TUCallCenter gave no list");
+}
+
+#pragma mark - SpringBoard: connection and calls
 
 typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER } call_t;
+typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      /* CXCallEndedReason */
 
 @interface B2LCarrier : NSObject <NSURLSessionWebSocketDelegate>
 @end
@@ -439,12 +467,9 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
     BOOL _open, _active, _connecting;
     int _retry;
     call_t _call;
-    CFAbsoluteTime _since;
-    NSUInteger _announcement, _serial;                 /* a call's timers check that they still belong to it */
-    UIWindow *_window, *_bannerWindow;
-    UILabel *_title, *_status, *_note, *_entry;
-    UIView *_keys;
-    UIButton *_red, *_green, *_mute, *_pad;
+    NSUInteger _announcement, _serial;  /* a call's timers check that they still belong to it */
+    BOOL _shown;                        /* the call service has this call on the screen */
+    UIWindow *_bannerWindow;
     NSTimer *_clock;
 }
 
@@ -464,10 +489,26 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
         (void)t;
         NSString *n = digits_of([NSString stringWithContentsOfFile:DIAL_FILE encoding:NSUTF8StringEncoding error:nil] ?: @"");
         [[NSFileManager defaultManager] removeItemAtPath:DIAL_FILE error:nil];
-        if (n.length) [weak dial:n];
+        if (n.length) [weak dial:n shown:NO];
     });
+    dispatch_queue_t main = dispatch_get_main_queue();
+    hear("start", main, ^(uint64_t v) { [weak dial:unpack(v) shown:YES]; });
+    hear("shown", main, ^(uint64_t v) { [weak callShown:v != 0]; });
+    hear("answer", main, ^(uint64_t v) { (void)v; [weak answered]; });
+    hear("hangup", main, ^(uint64_t v) { (void)v; [weak hungUp]; });
+    hear("mute", main, ^(uint64_t v) { atomic_store(&au.muted, v != 0); plog(@"call: mute %llu", v); });
+    for (int i = 0; i < 12; i++) {
+        NSString *k = [@"0123456789*#" substringWithRange:NSMakeRange((NSUInteger)i, 1)];
+        hear([NSString stringWithFormat:@"key.%d", i].UTF8String, main, ^(uint64_t v) {      /* v counts the presses: quick ones may arrive as one */
+            static uint64_t seen[12];
+            uint64_t n = v > seen[i] && v - seen[i] < 5 ? v - seen[i] : 1;
+            seen[i] = v;
+            while (n--) [weak key:k];
+        });
+    }
     plog(@"carrier: start, number %@, notify %u", _number ? @"known" : @"new", e);
     [NSTimer scheduledTimerWithTimeInterval:15 repeats:YES block:^(NSTimer *t) { (void)t; [weak keepAlive]; }];
+    wake_call_service();
     [self connect];
 }
 
@@ -532,7 +573,7 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
     [_ws cancel];
     _ws = nil;
     net_set(NO);
-    if (_call != CALL_NONE && _call != CALL_OVER) [self over:@"Verbindung verloren" sound:nil];
+    if (_call != CALL_NONE && _call != CALL_OVER) [self over:END_FAILED text:@"Verbindung zum Server verloren" sound:nil];
     int wait = MIN(30, 3 << MIN(_retry++, 3));
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self connect]; });
 }
@@ -616,19 +657,19 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (serial == self->_serial) block(); });
 }
 
-- (void)dial:(NSString *)n
+- (void)dial:(NSString *)n shown:(BOOL)shown
 {
-    plog(@"call: dial, %lu digits", (unsigned long)n.length);
+    plog(@"call: dial, %lu digits%s", (unsigned long)n.length, shown ? " (iOS shows it already)" : "");
     if (_call != CALL_NONE && _call != CALL_OVER) return;
+    NSString *no = [@[@"110", @"112", @"911", @"999", @"000"] containsObject:n] ? @"Kein Notruf möglich! Bitte ein anderes Telefon benutzen."
+        : !_open ? @"Kein Netz – bitte WLAN einschalten." : nil;
+    if (no) { if (shown) tell("ended", END_FAILED); [self banner:no from:@"Fake Carrier"]; return; }
     _serial++;
     _peer = n; _callId = nil; _typed = @""; _early = nil;
     _call = CALL_OUT;
-    [self showCall:pretty(n) status:@"Anrufen …"];
-    if ([@[@"110", @"112", @"911", @"999", @"000"] containsObject:n]) {
-        [self over:@"Kein Notruf möglich! Bitte ein anderes Telefon benutzen." sound:nil];
-        return;
-    }
-    if (!_open) { [self over:@"Kein Netz – WLAN einschalten" sound:nil]; return; }
+    _shown = shown;
+    if (!shown) [self show:"out"];
+    [self clock];
     audio_start();
     if (![n isEqual:SERVICE]) atomic_store(&au.tone, TONE_RINGBACK);
     NSUInteger serial = _serial;
@@ -640,25 +681,24 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
         }
         if (status != 200 || !call) {
             NSString *e = json[@"error"];
-            NSString *text = [e isEqual:@"caller_disconnected"] ? @"Getrennt – bitte 444 anrufen"
-                : [e isEqual:@"callee_disconnected"] ? @"Teilnehmer nicht erreichbar"
-                : [e isEqual:@"self_call"] ? @"Das ist deine eigene Nummer"
-                : status ? @"Nummer nicht vergeben" : @"Server nicht erreichbar";
-            [self over:text sound:status ? @"/ivr/failed.ulaw" : nil];
+            NSString *text = [e isEqual:@"caller_disconnected"] ? (self->_lastSMS ?: @"Getrennt – bitte 444 anrufen.")
+                : [e isEqual:@"callee_disconnected"] ? @"Der Teilnehmer ist nicht erreichbar."
+                : [e isEqual:@"self_call"] ? @"Das ist deine eigene Nummer."
+                : status ? @"Diese Nummer ist nicht vergeben." : @"Der Server ist nicht erreichbar.";
+            [self over:END_FAILED text:text sound:status ? @"/ivr/failed.ulaw" : nil];
             return;
         }
         self->_callId = call[@"id"];
         if ([json[@"service"] boolValue]) {
             self->_call = CALL_SERVICE;
             [self talkStarted];
-            self->_note.text = [NSString stringWithFormat:@"%@\n\n%@", json[@"speech"] ?: @"", self->_active || !self->_lastSMS ? @"" : [@"SMS von 444: " stringByAppendingString:self->_lastSMS]];
             [self play:json[@"audio"]];
-            if ([json[@"hangup"] boolValue]) [self after:4 call:^{ [self over:@"Anruf beendet" sound:nil]; }];
-            else [self keypad:YES];
+            if ([json[@"hangup"] boolValue]) [self after:4 call:^{ [self over:END_REMOTE text:nil sound:nil]; }];
+            else if (self->_lastSMS) [self banner:self->_lastSMS from:@"Nachricht von 444"];    /* the code, to read while typing */
             return;
         }
-        self->_status.text = @"Klingelt …";
-        [self after:35 call:^{ if (self->_call == CALL_OUT) { [self endOnServer]; [self over:@"Keine Antwort" sound:nil]; } }];
+        tell("ringing", 0);
+        [self after:35 call:^{ if (self->_call == CALL_OUT) { [self endOnServer]; [self over:END_UNANSWERED text:nil sound:nil]; } }];
         if (self->_early) [self update:self->_early];
     }];
 }
@@ -674,15 +714,33 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
     _serial++;
     _callId = call[@"id"]; _peer = call[@"from"]; _typed = @""; _early = nil;
     _call = CALL_IN;
-    @try {
-        id light = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("SBBacklightController"), sel_registerName("sharedInstance"));
-        SEL on = sel_registerName("turnOnScreenFullyWithBacklightSource:");
-        if ([light respondsToSelector:on]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(light, on, 0);
-    } @catch (NSException *e) { plog(@"screen: %@", e.reason); }
-    [self showCall:pretty(_peer) status:@"Eingehender Anruf"];
-    audio_start();
-    atomic_store(&au.tone, TONE_INCOMING);
-    [self after:35 call:^{ if (self->_call == CALL_IN) { [self answer:NO]; [self over:@"Verpasster Anruf" sound:nil]; } }];
+    _shown = NO;
+    [self show:"in"];
+    [self after:35 call:^{ if (self->_call == CALL_IN) { [self answer:NO]; [self over:END_UNANSWERED text:nil sound:nil]; } }];
+}
+
+/* Hands the call to iOS's call service. */
+- (void)show:(const char *)what
+{
+    uint64_t n = pack(_peer);
+    wake_call_service();
+    tell(what, n);
+    for (int s = 2; s < 10; s += 3)
+        [self after:s call:^{ if (!self->_shown) { plog(@"call: the call service has not answered, once more"); tell(what, n); } }];
+    [self after:11 call:^{
+        if (self->_shown) return;
+        plog(@"call: iOS did not show the call");
+        if (self->_call == CALL_IN) [self answer:NO]; else [self endOnServer];
+        [self over:END_FAILED text:@"Der Anrufdienst von iOS antwortet nicht." sound:nil];
+    }];
+}
+- (void)callShown:(BOOL)ok
+{
+    plog(@"call: iOS %s", ok ? "shows it" : "refused it");
+    if (ok) { _shown = YES; return; }
+    if (_call == CALL_NONE || _call == CALL_OVER) return;
+    if (_call == CALL_IN) [self answer:NO]; else [self endOnServer];
+    [self over:END_FAILED text:nil sound:nil];
 }
 
 - (void)update:(NSDictionary *)call
@@ -694,6 +752,7 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
     plog(@"call: %@", s);
     if ([s isEqual:@"connected"] && (_call == CALL_OUT || _call == CALL_IN)) {
         _call = CALL_TALK;
+        audio_start();
         [self talkStarted];
         NSURLSessionWebSocketTask *ws = _ws;
         static _Atomic int waiting;
@@ -703,22 +762,22 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
             atomic_fetch_add(&waiting, 1);
             [ws sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithData:frame] completionHandler:^(NSError *e) { (void)e; atomic_fetch_sub(&waiting, 1); }];
         });
-    } else if ([s isEqual:@"declined"]) [self over:@"Abgelehnt" sound:nil];
-    else if ([s isEqual:@"ended"]) [self over:_call == CALL_IN ? @"Verpasster Anruf" : @"Anruf beendet" sound:nil];
+    } else if ([s isEqual:@"declined"]) [self over:END_REMOTE text:nil sound:nil];
+    else if ([s isEqual:@"ended"]) [self over:_call == CALL_IN ? END_UNANSWERED : END_REMOTE text:nil sound:nil];
+}
+
+- (void)clock
+{
+    [_clock invalidate];
+    _clock = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) { (void)t; audio_watch(); }];
 }
 
 - (void)talkStarted
 {
     atomic_store(&au.tone, TONE_NONE);
     atomic_store(&au.muted, false);
-    _since = CFAbsoluteTimeGetCurrent();
-    _clock = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
-        (void)t;
-        int s = (int)(CFAbsoluteTimeGetCurrent() - self->_since);
-        self->_status.text = [NSString stringWithFormat:@"%02d:%02d", s / 60, s % 60];
-    }];
-    _status.text = @"00:00";
-    [self buttons];
+    [self clock];
+    tell("connected", 0);
 }
 
 - (void)play:(NSString *)path
@@ -743,7 +802,7 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
     [self post:@"/api/call/answer" body:@{ @"number": _number, @"callId": _callId, @"accept": @(accept) } then:^(NSInteger status, NSDictionary *json) {
         if (!accept || serial != self->_serial) return;
         if (status == 200) [self update:json[@"call"]];
-        else [self over:@"Anruf fehlgeschlagen" sound:nil];
+        else [self over:END_FAILED text:nil sound:nil];
     }];
 }
 
@@ -752,7 +811,8 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
     if (_callId) [self post:@"/api/call/end" body:@{ @"number": _number, @"callId": _callId } then:nil];
 }
 
-- (void)over:(NSString *)text sound:(NSString *)path
+/* reason: what the call list and the call screen say. text: only for what they cannot say. */
+- (void)over:(end_t)reason text:(NSString *)text sound:(NSString *)path
 {
     if (_call == CALL_NONE || _call == CALL_OVER) return;
     _call = CALL_OVER;
@@ -760,77 +820,50 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
     [_clock invalidate]; _clock = nil;
     atomic_store(&au.tone, TONE_NONE);
     atomic_store(&au.mic_on, false);
-    _status.text = text;
-    [self keypad:NO];
-    [self buttons];
-    if (path) [self play:path]; else audio_stop();
-    [self after:path ? 4.5 : 2.5 call:^{ [self close]; }];
+    if (path) { [self clock]; [self play:path]; } else audio_stop();
+    if (text) [self banner:text from:@"Fake Carrier"];
+    [self after:path ? 4.5 : 0 call:^{ tell("ended", reason); [self close]; }];
 }
 
 - (void)close
 {
     _serial++;
+    [_clock invalidate]; _clock = nil;
     audio_stop();
     _call = CALL_NONE;
-    _window.hidden = YES;
-    _window = nil;
     NSString *sms = _pendingSMS;
     _pendingSMS = nil;
     if (sms) [self banner:sms];
 }
 
-#pragma mark buttons
-
-- (void)red
+/* the buttons of iOS's call screen, by way of callservicesd */
+- (void)answered { if (_call == CALL_IN) [self answer:YES]; }
+- (void)hungUp
 {
-    if (_call == CALL_OVER) { [self close]; return; }
-    if (_call == CALL_IN) { [self answer:NO]; [self over:@"Abgelehnt" sound:nil]; return; }
-    if (_call != CALL_SERVICE) [self endOnServer];
-    [self over:@"Anruf beendet" sound:nil];
+    plog(@"call: hung up on the phone");
+    if (_call == CALL_NONE) return;
+    if (_call == CALL_IN) [self answer:NO];
+    else if (_call == CALL_OUT || _call == CALL_TALK) [self endOnServer];
+    [self close];
 }
-- (void)green { if (_call == CALL_IN) { _status.text = @"Verbinden …"; atomic_store(&au.tone, TONE_NONE); [self answer:YES]; } }
-- (void)muteTapped
-{
-    bool on = !atomic_load(&au.muted);
-    atomic_store(&au.muted, on);
-    _mute.backgroundColor = on ? UIColor.whiteColor : [UIColor colorWithWhite:1 alpha:0.18];
-    [_mute setTitleColor:on ? UIColor.blackColor : UIColor.whiteColor forState:UIControlStateNormal];
-}
-- (void)padTapped { [self keypad:_keys.hidden]; }
-- (void)keypad:(BOOL)show { _keys.hidden = _entry.hidden = !show; }
 
-- (void)key:(UIButton *)button
+- (void)key:(NSString *)k
 {
-    NSString *k = [button titleForState:UIControlStateNormal];
+    if (_call != CALL_SERVICE) return;
     if (![k isEqual:@"#"]) {
-        if (![k isEqual:@"*"] && _typed.length < 15) _typed = [_typed stringByAppendingString:k];
-        else if ([k isEqual:@"*"]) _typed = @"";
-        _entry.text = _typed;
+        if ([k isEqual:@"*"]) _typed = @"";
+        else if (_typed.length < 20) _typed = [_typed stringByAppendingString:k];
         return;
     }
-    if (_call != CALL_SERVICE) return;
     NSString *entered = _typed;
+    _typed = @"";
     NSUInteger serial = _serial;
     [self post:@"/api/ivr/submit" body:@{ @"number": _number, @"digits": entered } then:^(NSInteger status, NSDictionary *json) {
         if (serial != self->_serial) return;
-        self->_typed = @""; self->_entry.text = @"";
-        self->_note.text = status == 200 ? json[@"speech"] : @"Server nicht erreichbar";
-        if (![json[@"ok"] boolValue] && self->_lastSMS) self->_note.text = [NSString stringWithFormat:@"%@\n\nSMS von 444: %@", self->_note.text, self->_lastSMS];
+        plog(@"444: %lu digits, status %ld, ok %d", (unsigned long)entered.length, (long)status, [json[@"ok"] boolValue]);
         [self play:json[@"audio"]];
-        if ([json[@"hangup"] boolValue]) [self after:3.5 call:^{ [self over:@"Anruf beendet" sound:nil]; }];
+        if ([json[@"hangup"] boolValue]) { [self hideBanner]; [self after:3.5 call:^{ [self over:END_REMOTE text:nil sound:nil]; }]; }
     }];
-}
-
-- (void)buttons
-{
-    _green.hidden = _call != CALL_IN;
-    _mute.hidden = _call != CALL_TALK;
-    _pad.hidden = _call != CALL_SERVICE;
-    CGFloat w = _window.bounds.size.width, y = _window.bounds.size.height - 120;
-    _red.center = CGPointMake(_call == CALL_IN ? w * 0.27 : w / 2, y);
-    _green.center = CGPointMake(w * 0.73, y);
-    _mute.center = CGPointMake(w * 0.82, y);
-    _pad.center = CGPointMake(w * 0.18, y);
 }
 
 #pragma mark screen
@@ -864,62 +897,18 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
     return l;
 }
 
-- (UIButton *)button:(NSString *)title size:(CGFloat)d color:(UIColor *)color action:(SEL)action in:(UIView *)view
-{
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-    b.frame = CGRectMake(0, 0, d, d);
-    b.layer.cornerRadius = d / 2;
-    b.backgroundColor = color;
-    b.titleLabel.font = [UIFont systemFontOfSize:title.length > 1 ? 13 : 30];
-    b.titleLabel.adjustsFontSizeToFitWidth = YES;
-    [b setTitle:title forState:UIControlStateNormal];
-    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    [view addSubview:b];
-    return b;
-}
-
-- (void)showCall:(NSString *)title status:(NSString *)status
-{
-    [_clock invalidate]; _clock = nil;
-    _bannerWindow.hidden = YES; _bannerWindow = nil;
-    _window.hidden = YES;
-    _window = [self windowAt:2100];
-    UIView *v = _window.rootViewController.view;
-    v.frame = _window.bounds;
-    v.backgroundColor = [UIColor colorWithRed:0.09 green:0.11 blue:0.16 alpha:1];
-    CGFloat w = v.bounds.size.width, h = v.bounds.size.height;
-    _status = [self label:CGRectMake(20, h * 0.10, w - 40, 26) size:19 in:v];
-    _status.textColor = [UIColor colorWithWhite:1 alpha:0.7];
-    _status.text = status;
-    _title = [self label:CGRectMake(16, h * 0.10 + 30, w - 32, 46) size:34 in:v];
-    _title.text = title;
-    _note = [self label:CGRectMake(24, h * 0.10 + 82, w - 48, 120) size:15 in:v];
-    _note.numberOfLines = 0;
-    _entry = [self label:CGRectMake(20, h * 0.10 + 206, w - 40, 34) size:26 in:v];
-    CGFloat d = 66, gapX = 26, gapY = 12, top = h * 0.10 + 248;
-    _keys = [[UIView alloc] initWithFrame:CGRectMake((w - 3 * d - 2 * gapX) / 2, top, 3 * d + 2 * gapX, 4 * d + 3 * gapY)];
-    [v addSubview:_keys];
-    NSArray *names = @[@"1", @"2", @"3", @"4", @"5", @"6", @"7", @"8", @"9", @"*", @"0", @"#"];
-    UIColor *grey = [UIColor colorWithWhite:1 alpha:0.18];
-    for (NSUInteger i = 0; i < 12; i++) {
-        UIButton *b = [self button:names[i] size:d color:grey action:@selector(key:) in:_keys];
-        b.frame = CGRectMake((CGFloat)(i % 3) * (d + gapX), (CGFloat)(i / 3) * (d + gapY), d, d);
-    }
-    _red = [self button:@"Auflegen" size:76 color:UIColor.systemRedColor action:@selector(red) in:v];
-    _green = [self button:@"Annehmen" size:76 color:UIColor.systemGreenColor action:@selector(green) in:v];
-    _mute = [self button:@"Stumm" size:62 color:grey action:@selector(muteTapped) in:v];
-    _pad = [self button:@"Tasten" size:62 color:grey action:@selector(padTapped) in:v];
-    [self keypad:NO];
-    [self buttons];
-    _window.hidden = NO;
-}
-
 /* An SMS: a banner from 444. A tap calls 444, where the text stays readable while the number is typed. */
 - (void)banner:(NSString *)text
 {
     if (![text isKindOfClass:[NSString class]]) return;
     plog(@"sms from 444");
     if (_call != CALL_NONE) { _pendingSMS = text; return; }     /* shown after the call */
+    [self banner:text from:@"Nachricht von 444"];
+}
+- (void)hideBanner { _bannerWindow.hidden = YES; _bannerWindow = nil; }
+
+- (void)banner:(NSString *)text from:(NSString *)title
+{
     UIWindow *w = [self windowAt:2050];
     CGFloat width = UIScreen.mainScreen.bounds.size.width;
     w.frame = CGRectMake(10, 50, width - 20, 118);
@@ -930,7 +919,7 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
     UILabel *from = [self label:CGRectMake(18, 10, width - 56, 20) size:15 in:v];
     from.font = [UIFont boldSystemFontOfSize:15];
     from.textAlignment = NSTextAlignmentLeft;
-    from.text = @"Nachricht von 444";
+    from.text = title;
     UILabel *body = [self label:CGRectMake(18, 32, width - 56, 78) size:15 in:v];
     body.textAlignment = NSTextAlignmentLeft;
     body.numberOfLines = 0;
@@ -946,22 +935,273 @@ typedef enum { CALL_NONE, CALL_OUT, CALL_IN, CALL_TALK, CALL_SERVICE, CALL_OVER 
 }
 - (void)bannerTapped
 {
-    _bannerWindow.hidden = YES; _bannerWindow = nil;
-    if (!_active) [self dial:SERVICE];
+    [self hideBanner];
+    if (!_active && _call == CALL_NONE) [self dial:SERVICE shown:NO];
 }
 @end
 
-/* Three starts of SpringBoard in a row that did not last a minute: this library stays out, so it can never keep the phone
+#pragma mark - callservicesd
+
+/* The call source of cellular calls, inside iOS's call service. iOS does the rest: call screen, ringing, lock screen, call list. */
+#define CELLULAR @"com.apple.coretelephony"
+static dispatch_queue_t csd_q;          /* everything below happens on it */
+static id csd_data, csd_provider, csd_source;
+static NSUUID *csd_uuid;                /* the call */
+static BOOL csd_out, csd_accepted;
+static id csd_answer;                   /* the answer action, open until the other side is connected */
+static _Atomic int csd_launches;
+
+static BOOL act(id action, const char *how)
+{
+    SEL s = sel_registerName(how);
+    if (![action respondsToSelector:s]) return NO;
+    ((void (*)(id, SEL))objc_msgSend)(action, s);
+    return YES;
+}
+static void report(const char *selector, id second)
+{
+    SEL s = sel_registerName(selector);
+    if (![csd_provider respondsToSelector:s]) { plog(@"csd: provider has no %s", selector); return; }
+    ((void (*)(id, SEL, id, id))objc_msgSend)(csd_provider, s, csd_uuid, second);
+}
+static void csd_forget(void) { csd_uuid = nil; csd_answer = nil; csd_out = csd_accepted = NO; }
+
+@interface B2LCellular : NSObject
+@end
+@implementation B2LCellular
+- (void)providerDidBegin:(id)provider { (void)provider; plog(@"csd: provider began"); }
+- (void)providerDidReset:(id)provider
+{
+    (void)provider;
+    plog(@"csd: provider reset");
+    if (csd_uuid) tell("hangup", 0);
+    csd_forget();
+}
+- (void)provider:(id)provider performStartCallAction:(id)action
+{
+    (void)provider;
+    NSString *n = digits_of(request_number(action));
+    plog(@"csd: iOS starts a call, %lu digits", (unsigned long)n.length);
+    if (csd_uuid || !n.length || !pack(n)) { act(action, "fail"); return; }
+    csd_uuid = [action valueForKey:@"callUUID"];
+    csd_out = csd_accepted = YES;
+    act(action, "fulfill");
+    tell("start", pack(n));
+}
+- (void)provider:(id)provider performAnswerCallAction:(id)action
+{
+    (void)provider;
+    plog(@"csd: answered");
+    if (!csd_uuid) { act(action, "fail"); return; }
+    csd_answer = action;
+    tell("answer", 0);
+}
+- (void)provider:(id)provider performEndCallAction:(id)action
+{
+    (void)provider;
+    BOOL ours = csd_uuid && [[action valueForKey:@"callUUID"] isEqual:csd_uuid];
+    plog(@"csd: hung up%s", ours ? "" : " (an older call)");
+    if (ours) { tell("hangup", 0); csd_forget(); }
+    act(action, "fulfill");
+}
+- (void)provider:(id)provider performSetMutedCallAction:(id)action
+{
+    (void)provider;
+    tell("mute", [[action valueForKey:@"muted"] boolValue]);
+    act(action, "fulfill");
+}
+- (void)provider:(id)provider performPlayDTMFCallAction:(id)action
+{
+    (void)provider;
+    static uint64_t presses[12];
+    NSString *digits = [action valueForKey:@"digits"];
+    for (NSUInteger i = 0; i < digits.length; i++) {
+        NSRange at = [@"0123456789*#" rangeOfString:[digits substringWithRange:NSMakeRange(i, 1)]];
+        if (at.location == NSNotFound) continue;
+        char name[8];
+        snprintf(name, sizeof(name), "key.%d", (int)at.location);
+        tell(name, ++presses[at.location]);
+    }
+    act(action, "fulfill");
+}
+- (void)provider:(id)provider performSetHeldCallAction:(id)action { (void)provider; act(action, "fail"); }
+- (void)provider:(id)provider performSetGroupCallAction:(id)action { (void)provider; act(action, "fail"); }
+- (void)provider:(id)provider timedOutPerformingAction:(id)action { (void)provider; plog(@"csd: too slow for %@", [action class]); }
+@end
+
+static id csd_update(uint64_t number)
+{
+    id handle = ((id (*)(id, SEL, NSInteger, id))objc_msgSend)([objc_getClass("CXHandle") alloc], sel_registerName("initWithType:value:"), 2 /* phone number */, unpack(number));
+    id update = [[objc_getClass("CXCallUpdate") alloc] init];
+    NSDictionary *values = @{ @"remoteHandle": handle, @"hasVideo": @NO, @"supportsDTMF": @YES, @"supportsHolding": @NO, @"supportsGrouping": @NO, @"supportsUngrouping": @NO };
+    for (NSString *key in values) {
+        @try { [update setValue:values[key] forKey:key]; } @catch (NSException *e) { plog(@"csd: %@: %@", key, e.reason); }
+    }
+    return update;
+}
+
+static IMP o_launch;
+static void h_launch(id self, SEL _cmd, id call, id url)
+{
+    atomic_fetch_add(&csd_launches, 1);
+    plog(@"csd: iOS opens its call screen");
+    ((void (*)(id, SEL, id, id))o_launch)(self, _cmd, call, url);
+}
+
+/* iOS opens the call screen by itself for a call that rings or that it dialled; for one reported as already dialled it does not. */
+static void csd_screen(void)
+{
+    NSUUID *uuid = csd_uuid;
+    int before = atomic_load(&csd_launches);
+    id data = csd_data;
+    dispatch_queue_t queue = get(data, "queue");
+    if (!queue) { plog(@"csd: no queue"); return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (csd_out ? 50 : 1200) * NSEC_PER_MSEC), queue, ^{
+        if (atomic_load(&csd_launches) != before) return;
+        @try {
+            SEL find = sel_registerName("_callWithUUID:"), open = sel_registerName("_launchInCallApplicationForCall:withURL:");
+            id call = [data respondsToSelector:find] ? ((id (*)(id, SEL, id))objc_msgSend)(data, find, uuid) : nil;
+            id controller = get(data, "callStateController"), url = get([NSURL class], "faceTimeShowInCallUIURL");
+            plog(@"csd: opening the call screen: call %d controller %d url %d", call != nil, controller != nil, url != nil);
+            if (call && url && [controller respondsToSelector:open]) ((void (*)(id, SEL, id, id))objc_msgSend)(controller, open, call, url);
+        } @catch (NSException *e) { plog(@"csd: call screen: %@", e.reason); }
+    });
+}
+
+static void csd_new(uint64_t number, BOOL out)
+{
+    if (csd_uuid) { if (csd_accepted) tell("shown", 1); return; }       /* asked twice, or dialled by iOS itself */
+    if (!csd_provider || !number) { plog(@"csd: no provider yet"); return; }
+    @try {
+        NSUUID *uuid = csd_uuid = [NSUUID UUID];
+        csd_out = out;
+        plog(@"csd: %s call", out ? "outgoing" : "incoming");
+        if (out) {
+            report("reportNewOutgoingCallWithUUID:update:", csd_update(number));
+            csd_accepted = YES;
+            tell("shown", 1);
+            csd_screen();
+            return;
+        }
+        ((void (*)(id, SEL, id, id, id))objc_msgSend)(csd_provider, sel_registerName("reportNewIncomingCallWithUUID:update:completion:"), uuid, csd_update(number), ^(NSError *error) {
+            dispatch_async(csd_q, ^{
+                if (error) plog(@"csd: iOS refused the call: %@", error);
+                if (csd_uuid != uuid) return;
+                if (error) { csd_forget(); tell("shown", 0); return; }
+                csd_accepted = YES;
+                tell("shown", 1);
+                csd_screen();
+            });
+        });
+    } @catch (NSException *e) { plog(@"csd: new call: %@", e.reason); csd_forget(); tell("shown", 0); }
+}
+
+static void csd_connected(void)
+{
+    if (!csd_uuid) return;
+    if (csd_out) { report("reportOutgoingCallWithUUID:connectedAtDate:", [NSDate date]); return; }
+    SEL s = sel_registerName("fulfillWithDateConnected:");
+    if ([csd_answer respondsToSelector:s]) ((void (*)(id, SEL, id))objc_msgSend)(csd_answer, s, [NSDate date]);
+    csd_answer = nil;
+}
+
+static void csd_ended(uint64_t reason)
+{
+    if (!csd_uuid) return;
+    if (csd_answer) act(csd_answer, "fail");
+    SEL s = sel_registerName("reportCallWithUUID:endedAtDate:reason:");
+    if ([csd_provider respondsToSelector:s]) ((void (*)(id, SEL, id, id, NSInteger))objc_msgSend)(csd_provider, s, csd_uuid, [NSDate date], (NSInteger)reason);
+    csd_forget();
+}
+
+static IMP o_find;
+static id h_find(id self, SEL _cmd, id identifier)
+{
+    if (csd_source && [identifier isEqual:CELLULAR]) return csd_source;
+    return ((id (*)(id, SEL, id))o_find)(self, _cmd, identifier);
+}
+
+static void csd_register(void)
+{
+    @try {
+        id manager = get(csd_data, "callSourceManager");
+        SEL find = sel_registerName("callSourceWithIdentifier:");
+        if (!manager || ![manager respondsToSelector:find]) { plog(@"csd: no call source manager"); return; }
+        id old = ((id (*)(id, SEL, id))objc_msgSend)(manager, find, CELLULAR);
+        plog(@"csd: cellular source before: %@", old);
+        id source = ((id (*)(id, SEL, id, id, id))objc_msgSend)([objc_getClass("CXInProcessCallSource") alloc],
+            sel_registerName("initWithIdentifier:bundleIdentifier:fallbackLocalizedName:"), CELLULAR, @"com.apple.mobilephone", @"Fake Carrier");
+        id config = ((id (*)(id, SEL, id))objc_msgSend)([objc_getClass("CXProviderConfiguration") alloc], sel_registerName("initWithLocalizedName:"), @"Fake Carrier");
+        NSDictionary *values = @{
+            @"maximumCallGroups": @1, @"maximumCallsPerCallGroup": @1, @"supportsAudioOnly": @YES, @"supportsVideo": @NO,
+            @"includesCallsInRecents": @YES, @"supportedHandleTypes": [NSSet setWithObjects:@1, @2, nil],
+        };
+        for (NSString *key in values) {
+            @try { [config setValue:values[key] forKey:key]; } @catch (NSException *e) { plog(@"csd: %@: %@", key, e.reason); }
+        }
+        id provider = ((id (*)(id, SEL, id, id))objc_msgSend)([objc_getClass("CXInProcessProvider") alloc], sel_registerName("initWithConfiguration:callSource:"), config, source);
+        if (!source || !provider) { plog(@"csd: source %d provider %d", source != nil, provider != nil); return; }
+        static B2LCellular *delegate;
+        delegate = [B2LCellular new];
+        for (NSString *name in @[@"CXProviderDelegate", @"CXProviderDelegatePrivate"]) {
+            Protocol *p = objc_getProtocol(name.UTF8String);
+            if (p) class_addProtocol([B2LCellular class], p);
+        }
+        ((void (*)(id, SEL, id, id))objc_msgSend)(provider, sel_registerName("setDelegate:queue:"), delegate, csd_q);
+        ((void (*)(id, SEL, id))objc_msgSend)(manager, sel_registerName("addCallSource:"), source);
+        csd_source = source;
+        o_find = hook("CXCallSourceManager", "callSourceWithIdentifier:", (IMP)h_find);
+        act(provider, "registerCurrentConfiguration");      /* once more: the first went out before the source was added */
+        dispatch_async(csd_q, ^{ csd_provider = provider; });
+        void *(*hold)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "os_transaction_create");
+        static void *held;
+        if (hold) held = hold("dev.b2l.phone");             /* launchd ends this service when it seems idle */
+        plog(@"csd: cellular source added, kept running %d", held != NULL);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), get(csd_data, "queue"), ^{
+            @try { plog(@"csd: iOS's providers: %@", [[get(csd_data, "callProviderManager") description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "]); }
+            @catch (NSException *e) { (void)e; }
+        });
+    } @catch (NSException *e) { plog(@"csd: register: %@", e.reason); }
+}
+
+static IMP o_set_manager;
+static void h_set_manager(id self, SEL _cmd, id manager)
+{
+    ((void (*)(id, SEL, id))o_set_manager)(self, _cmd, manager);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        csd_data = self;
+        dispatch_queue_t queue = get(self, "queue");
+        plog(@"csd: data source ready, queue %d", queue != nil);
+        dispatch_async(queue ?: dispatch_get_main_queue(), ^{ csd_register(); });
+    });
+}
+
+static void csd_init(void)
+{
+    csd_q = dispatch_queue_create("dev.b2l.phone.calls", DISPATCH_QUEUE_SERIAL);
+    o_set_manager = hook("CSDProviderCallDataSource", "setCallProviderManager:", (IMP)h_set_manager);
+    o_launch = hook("CSDCallStateController", "_launchInCallApplicationForCall:withURL:", (IMP)h_launch);
+    hear("in", csd_q, ^(uint64_t v) { csd_new(v, NO); });
+    hear("out", csd_q, ^(uint64_t v) { csd_new(v, YES); });
+    hear("ringing", csd_q, ^(uint64_t v) { (void)v; if (csd_uuid && csd_out) report("reportOutgoingCallWithUUID:startedConnectingAtDate:", [NSDate date]); });
+    hear("connected", csd_q, ^(uint64_t v) { (void)v; csd_connected(); });
+    hear("ended", csd_q, ^(uint64_t v) { csd_ended(v); });
+}
+
+/* Three starts of the process in a row that did not last a minute: this library stays out, so it can never keep the phone
  * from reaching the home screen. */
 static BOOL guard_ok(void)
 {
     int n = 0;
-    FILE *f = fopen(GUARD_FILE, "r");
+    static char path[128];
+    snprintf(path, sizeof(path), GUARD_FILE, getprogname());
+    FILE *f = fopen(path, "r");
     if (f) { if (fscanf(f, "%d", &n) != 1) n = 0; fclose(f); }
-    if (n >= 3) { plog(@"guard: %d short starts, staying out; delete " GUARD_FILE " to try again", n); return NO; }
-    f = fopen(GUARD_FILE, "w");
+    if (n >= 3) { plog(@"guard: %d short starts, staying out; delete %s to try again", n, path); return NO; }
+    f = fopen(path, "w");
     if (f) { fprintf(f, "%d", n + 1); fclose(f); }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ unlink(GUARD_FILE); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ unlink(path); });
     return YES;
 }
 
@@ -972,11 +1212,11 @@ static void springboard_init(void)
     dispatch_async(dispatch_get_main_queue(), ^{
         o_info = hook("STTelephonyStateProvider", "subscriptionInfoForSlot:", (IMP)h_info);
         o_sim = hook("STTelephonyStateProvider", "isSIMPresentForSlot:", (IMP)h_sim);
-        o_info_sb = hook("SBTelephonyManager", "_primarySubscriptionInfo", (IMP)h_info_sb);
+        o_radio = hook("STTelephonyStateProvider", "isCellularRadioCapabilityActive", (IMP)h_radio);
+        o_cellular = hook("STTelephonyStateProvider", "hasCellularTelephony", (IMP)h_cellular);
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         static B2LCarrier *carrier;
-        learn_status_values();
         carrier = [B2LCarrier new];
         [carrier start];
     });
@@ -987,4 +1227,5 @@ __attribute__((constructor)) static void b2l_phone_init(void)
     const char *me = getprogname();
     if (me && !strcmp(me, "MobilePhone")) phone_init();
     else if (me && !strcmp(me, "SpringBoard")) springboard_init();
+    else if (me && !strcmp(me, "callservicesd")) { plog(@"loaded in callservicesd"); if (guard_ok()) csd_init(); }
 }

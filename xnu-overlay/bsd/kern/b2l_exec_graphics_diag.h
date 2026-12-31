@@ -178,12 +178,13 @@ b2l_exec_glapp_inject(struct image_params *imgp, int pointer_size)
 	printf("B2L GLES APP: %s inserted (pid %d)\n", B2L_GLAPP_LIB, b2l_glapp_dyld_pid);
 	return 0;
 }
-/* Phone bridge, stage 1 (userspace/b2l-phone.m): b2l-phone-v2.dylib in MobilePhone.app (the original iOS
- * Phone app), by DYLD_INSERT_LIBRARIES; AMFI's dyld policy answers for this pid (b2l_amfi_constraint.h).
+/* Phone bridge (userspace/b2l-phone.m): b2l-phone-v3.dylib in MobilePhone.app (the original iOS Phone app) and in
+ * callservicesd (iOS's call service, which shows the original call screen), by DYLD_INSERT_LIBRARIES; AMFI's dyld policy answers for this pid (b2l_amfi_constraint.h).
  * Kill switch: boot-arg b2l_phone_inject=0. */
 #define B2L_PHONE_HOST "/MobilePhone.app/MobilePhone"
-#define B2L_PHONE_LIB "/usr/local/lib/b2l-phone-v2.dylib"
-int b2l_phone_dyld_pid = -1;
+#define B2L_CSD_PATH "/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd"
+#define B2L_PHONE_LIB "/usr/local/lib/b2l-phone-v3.dylib"
+int b2l_phone_dyld_pid = -1, b2l_csd_dyld_pid = -1;
 static int
 b2l_exec_phone_inject(struct image_params *imgp, int pointer_size)
 {
@@ -193,11 +194,13 @@ b2l_exec_phone_inject(struct image_params *imgp, int pointer_size)
 	if (!enabled || (pointer_size != 4 && pointer_size != 8)) return 0;
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 	size_t pl = strlen(path), hl = strlen(B2L_PHONE_HOST);
-	if (pl < hl || strcmp(path + pl - hl, B2L_PHONE_HOST)) return 0;
+	int csd = !strcmp(path, B2L_CSD_PATH);
+	if (!csd && (pl < hl || strcmp(path + pl - hl, B2L_PHONE_HOST))) return 0;
 	vnode_t lib = NULLVP;
 	if (vnode_lookup(B2L_PHONE_LIB, 0, &lib, vfs_context_kernel())) { printf("B2L PHONE: %s absent\n", B2L_PHONE_LIB); return 0; }
 	vnode_put(lib);
-	b2l_phone_dyld_pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
+	int pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
+	if (csd) b2l_csd_dyld_pid = pid; else b2l_phone_dyld_pid = pid;
 	if (b2l_exec_env_has(imgp, "DYLD_INSERT_LIBRARIES=", sizeof("DYLD_INSERT_LIBRARIES=") - 1)) return 0;
 	size_t len = sizeof(setting);
 	if (imgp->ip_argspace < (int)(len + 3 * pointer_size) || imgp->ip_strspace < (int)len) return 0;
@@ -205,7 +208,7 @@ b2l_exec_phone_inject(struct image_params *imgp, int pointer_size)
 	if (error) return error;
 	imgp->ip_argspace -= pointer_size;
 	imgp->ip_envc++;
-	printf("B2L PHONE: %s inserted (pid %d)\n", B2L_PHONE_LIB, b2l_phone_dyld_pid);
+	printf("B2L PHONE: %s inserted (pid %d)\n", B2L_PHONE_LIB, pid);
 	return 0;
 }
 static int
@@ -228,7 +231,7 @@ b2l_exec_sb_inject(struct image_params *imgp, int pointer_size)
 	else if (prefs) b2l_pf_dyld_pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
 	else b2l_sb_dyld_pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
 	if (b2l_exec_env_has(imgp, "DYLD_INSERT_LIBRARIES=", sizeof("DYLD_INSERT_LIBRARIES=") - 1)) return 0;
-	/* Phone bridge stage 2: SpringBoard holds the connection and the call screen (userspace/b2l-phone.m) */
+	/* Phone bridge: SpringBoard holds the connection and the sound (userspace/b2l-phone.m) */
 	PE_parse_boot_argn("b2l_phone_inject", &phone, sizeof(phone));
 	if (phone && !poster && !prefs) {
 		lib = NULLVP;
@@ -312,7 +315,7 @@ b2l_exec_graphics_diag(struct image_params *imgp, int pointer_size)
 	if (render_error) return render_error;
 	render_error = b2l_exec_glapp_inject(imgp, pointer_size);   /* B1L-0342 */
 	if (render_error) return render_error;
-	render_error = b2l_exec_phone_inject(imgp, pointer_size);   /* Phone bridge stage 1 */
+	render_error = b2l_exec_phone_inject(imgp, pointer_size);   /* Phone bridge */
 	if (render_error) return render_error;
 	render_error = b2l_exec_bt(imgp, pointer_size);   /* Bluetooth step 3 */
 	if (render_error) return render_error;
