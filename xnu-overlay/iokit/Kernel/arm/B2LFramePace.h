@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// Fixed frame rate between 40 and 60. The clock ticks 60 times a second while the frames are ready in time. When they are
+// The frame clock: a fixed 60 a second (boot-arg b2l_fps, default 60). What follows is the choice b2l_fps=0 makes: the clock ticks 60 times a second while the frames are ready in time. When they are
 // not, they would come after 17, 33 or 50 ms in turn, which looks like stutter: then the clock itself goes to an even 50,
 // and if that is still too fast to 40, never lower. Back up once the frames are ready early enough again, later each time
 // that was too soon. Where even 40 does not help (a video of 30 pictures, or a scene that needs longer), slower ticks only
 // cost time: 60 again, and no new try for a while.
-// Boot-arg b2l_fps: 0 this choice (default), 40, 50 or 60 always that rate. Times in ns; tested by tests/test-frame-rate.py.
+// It is not the default: the panel keeps showing 60 pictures a second, on which 50 and 40 are uneven themselves.
+// Boot-arg b2l_fps: 0 this choice, 40, 50 or 60 always that rate. Times in ns; tested by tests/test-frame-rate.py.
 #pragma once
 #include <stdint.h>
 

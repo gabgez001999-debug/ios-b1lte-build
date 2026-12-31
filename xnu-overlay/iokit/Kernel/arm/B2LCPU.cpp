@@ -536,7 +536,7 @@ static void b2l_thermal_thread(void *, wait_result_t)
     /* B1L-0316: Samsung's own S10 trips (exynos9820 DTB thermal-zones): BIG and MID control temperature 83 C
      * (big-control-temp, mid-control-temp, 0x14438 mC), next active trip 95 C (0x17318). 65/60/72 held the M4
      * at its 936 MHz floor most of the time (0311-0315: big 64-72 C). */
-    int hi = 83, lo = 80, crit = 95;   /* B1L-0319: lo 78 -> 80, the M4 comes back sooner */
+    int hi = 83, lo = 74, crit = 95;   /* lo 80 -> 74: up and down once a second at 80-83 C before; fewer rate changes */
     PE_parse_boot_argn("b2l_thr_hi", &hi, sizeof(hi));
     PE_parse_boot_argn("b2l_thr_lo", &lo, sizeof(lo));
     PE_parse_boot_argn("b2l_thr_crit", &crit, sizeof(crit));
@@ -550,9 +550,10 @@ static void b2l_thermal_thread(void *, wait_result_t)
     bool usable[4];
     /* Boost: the fastest level of the firmware's own table (it sets the voltage that belongs to it) up to these rates, the
      * highest the phone's DTB allows; not the A55 (B1L-0320). 20 s after the start, while the zone is cool.
-     * Boot-args b2l_boost=0 (off), b2l_boost_on / b2l_boost_off (C). */
+     * Off by default: see b2l_dvfs_start.
+     * Boot-args b2l_boost=1 (on), b2l_boost_on / b2l_boost_off (C). */
     static const uint32_t boost_khz[4] = { 0, 2400000, 2860000, 702000 };
-    int boost = 1, boost_on = 68, boost_off = 74;
+    int boost = 0, boost_on = 68, boost_off = 74;
     PE_parse_boot_argn("b2l_boost", &boost, sizeof(boost));
     PE_parse_boot_argn("b2l_boost_on", &boost_on, sizeof(boost_on));
     PE_parse_boot_argn("b2l_boost_off", &boost_off, sizeof(boost_off));
@@ -617,7 +618,10 @@ static void b2l_dvfs_start(processor_t const procs[MAX_CPUS])
      * DTB itself lists (dm-constraints / ufc tables), one step under each table top;
      * M4 uses its DT max-freq = pm_qos-booting (Samsung applies it at every boot). */
     static const uint32_t idx[3] = { 2, 3, 4 };
-    uint32_t target[3] = { 1456000, 2314000, 2704000 };
+    /* M4: 2470 MHz at 0.99 V. Faster (2600 and, boosted, 2808 at 1.13 V) it reached 101 C within seconds, which sent every
+     * cluster to 1 GHz for a quarter of a minute, 13 times in 47 minutes, with 686 rate changes and a total freeze (P27)
+     * within a second of the last one. A rate it can hold is faster in the end. */
+    uint32_t target[3] = { 1456000, 2314000, 2470000 };
     PE_parse_boot_argn("b2l_a75_khz", &target[1], sizeof(target[1]));
     PE_parse_boot_argn("b2l_m4_khz", &target[2], sizeof(target[2]));
     /* B1L-0320: A55 1846 -> 1456 MHz (a level of its fvmap, used by the throttle in 0319), and held there: since
@@ -684,7 +688,7 @@ static void b2l_dvfs_start(processor_t const procs[MAX_CPUS])
             te ? 0 : gt.rate[0], gpu_dvfs);
         for (uint32_t i = 0; !te && i < gt.count; i++)
             b2l_early_trace("B2L GPU DVFS: level %u %u kHz %u uV\n", i, gt.rate[i], gt.volt[i]);
-        if (!te && gpu_dvfs && gt.rate[0] <= 1000000) gpu_khz = b2l_acpm_pick(&gt, 650001);   /* B1L-0110: 650 MHz fixed (owner); the pick is strictly below */
+        if (!te && gpu_dvfs && gt.rate[0] <= 1000000) gpu_khz = b2l_acpm_pick(&gt, 702001);   /* 702 MHz fixed, the DT's maximum (B1L-0110: 650); 53-68 C in use; the pick is strictly below */
         if (gpu_khz) {
             int ge = b2l_acpm_send_rate(&a, 10, gpu_khz);
             b2l_early_trace("B2L GPU DVFS: request %u kHz ret=%d\n", gpu_khz, ge);

@@ -189,8 +189,6 @@ b2l_band_hash(const uint8_t *p, uint32_t bytesPerRow, uint32_t rows, uint32_t ro
 	return a ^ ((b << 13) | (b >> 51)) ^ ((c << 29) | (c >> 35)) ^ ((d << 47) | (d >> 17));
 }
 
-static uint32_t b2l_ring_recent;
-
 #define B2L_RING_COPY_CHUNKS 24
 #define B2L_RING_COPY_WORKERS 2
 static thread_call_t b2l_ring_calls[B2L_RING_COPY_WORKERS];
@@ -300,21 +298,22 @@ b2l_ring_present(B2LSurface *s)
 	uint32_t rowBytes = s->width * 4;
 	uint32_t bands = (s->height + B2L_RING_BAND_ROWS - 1) / B2L_RING_BAND_ROWS;
 	uint64_t t0 = mach_absolute_time();
-	if (b2l_ring_recent * 2 >= bands) {
-		uint32_t moving = 0;
-		for (uint32_t band = 0; band < bands; band++) {
-			uint64_t h = b2l_band_hash((const uint8_t *)src + s->offset + (uint64_t)band * B2L_RING_BAND_ROWS * s->bytesPerRow,
-			    s->bytesPerRow, 1, rowBytes);
-			moving += h != b2l_ring_probe[band];
-			b2l_ring_probe[band] = h;
-		}
+	/* One row of each band tells whether the picture moves. If it does, all of it is copied, by several CPUs: finding
+	 * the unchanged bands of such a picture took one CPU 10 ms, on every third frame, which was seen as a stutter. */
+	uint32_t moving = 0;
+	for (uint32_t band = 0; band < bands; band++) {
+		uint64_t h = b2l_band_hash((const uint8_t *)src + s->offset + (uint64_t)band * B2L_RING_BAND_ROWS * s->bytesPerRow,
+		    s->bytesPerRow, 1, rowBytes);
+		moving += h != b2l_ring_probe[band];
+		b2l_ring_probe[band] = h;
+	}
+	if (moving * 4 >= bands) {
 		b2l_zc_wait_latch();
 		uint64_t t1 = mach_absolute_time();
 		b2l_ring_copy_all((const uint8_t *)src + s->offset, (uint8_t *)out, s->bytesPerRow, dst->bytesPerRow, rowBytes,
 		    s->height);
 		memset(b2l_ring_valid[back], 0, sizeof(b2l_ring_valid[back]));
 		b2l_ring_stats(t1 - t0, 0, mach_absolute_time() - t1, bands, bands, true);
-		b2l_ring_recent = moving * 4 < bands ? 0 : bands;
 	} else {
 		uint64_t hashes[B2L_RING_BANDS];
 		for (uint32_t band = 0; band < bands; band++) {
@@ -322,7 +321,6 @@ b2l_ring_present(B2LSurface *s)
 			uint32_t rows = s->height - y < B2L_RING_BAND_ROWS ? s->height - y : B2L_RING_BAND_ROWS;
 			hashes[band] = b2l_band_hash((const uint8_t *)src + s->offset + (uint64_t)y * s->bytesPerRow, s->bytesPerRow,
 			    rows, rowBytes);
-			b2l_ring_probe[band] = 0;
 		}
 		uint64_t t1 = mach_absolute_time();
 		b2l_zc_wait_latch();
@@ -349,7 +347,6 @@ b2l_ring_present(B2LSurface *s)
 			copied++;
 		}
 		b2l_ring_stats(t1 - t0, t2 - t1, mach_absolute_time() - t2, copied, bands, false);
-		b2l_ring_recent = copied;
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
 	s->cpuUsed();
@@ -509,7 +506,7 @@ AppleCLCD::start(IOService *provider)
 		OSSafeReleaseNULL(fWorkLoop);
 		return false;
 	}
-	uint32_t fps = 0;
+	uint32_t fps = 60;      /* always: the panel shows 60 a second, so any other clock is uneven on it */
 	PE_parse_boot_argn("b2l_fps", &fps, sizeof(fps));
 	b2l_pace_init(&b2l_rate, fps);
 	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
