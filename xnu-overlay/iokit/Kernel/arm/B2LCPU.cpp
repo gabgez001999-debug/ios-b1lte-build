@@ -546,10 +546,21 @@ static void b2l_thermal_thread(void *, wait_result_t)
     b2l_tmu_start_block(0);
     b2l_tmu_start_block(1);
     static struct b2l_acpm_table t[4];
-    uint32_t base[4], floor[4], lv[4];
+    uint32_t base[4], floor[4], lv[4], top[4];
     bool usable[4];
+    /* Boost: the fastest level of the firmware's own table (it sets the voltage that belongs to it) up to these rates, the
+     * highest the phone's DTB allows; not the A55 (B1L-0320). 20 s after the start, while the zone is cool.
+     * Boot-args b2l_boost=0 (off), b2l_boost_on / b2l_boost_off (C). */
+    static const uint32_t boost_khz[4] = { 0, 2400000, 2860000, 702000 };
+    int boost = 1, boost_on = 68, boost_off = 74;
+    PE_parse_boot_argn("b2l_boost", &boost, sizeof(boost));
+    PE_parse_boot_argn("b2l_boost_on", &boost_on, sizeof(boost_on));
+    PE_parse_boot_argn("b2l_boost_off", &boost_off, sizeof(boost_off));
     for (unsigned c = 0; c < 4; c++) {
         usable[c] = b2l_acpm_table(&b2l_thr_acpm, idx[c], &t[c]) == 0;
+        bool read = usable[c];
+        for (unsigned k = 0; read && k < t[c].count; k++)
+            b2l_early_trace("B2L THERMAL: %s level %u %u kHz %u uV\n", name[c], k, t[c].rate[k], t[c].volt[k]);
         if (!b2l_thr_target[c]) usable[c] = false;          /* (the GPU when G4 did not set it) */
         if (!usable[c] && b2l_thr_target[c]) {
             /* No readable fvmap: a ladder from the boot target; ACPM rounds each request to a firmware level. */
@@ -564,9 +575,12 @@ static void b2l_thermal_thread(void *, wait_result_t)
             floor[c] = base[c];
             while (floor[c] + 1 < t[c].count && t[c].rate[floor[c]] > floor_khz[c]) floor[c]++;
         } else floor[c] = 0;
-        lv[c] = base[c];
-        b2l_early_trace("B2L THERMAL: %s table=%d levels=%u base=%u kHz floor=%u kHz\n", name[c], usable[c] ? 0 : -1,
-            usable[c] ? t[c].count : 0, usable[c] ? t[c].rate[base[c]] : 0, usable[c] ? t[c].rate[floor[c]] : 0);
+        lv[c] = top[c] = base[c];
+        if (read && usable[c] && boost && boost_khz[c])
+            while (top[c] > 0 && t[c].rate[top[c] - 1] <= boost_khz[c]) top[c]--;
+        b2l_early_trace("B2L THERMAL: %s table=%d levels=%u base=%u kHz floor=%u kHz boost=%u kHz\n", name[c], usable[c] ? 0 : -1,
+            usable[c] ? t[c].count : 0, usable[c] ? t[c].rate[base[c]] : 0, usable[c] ? t[c].rate[floor[c]] : 0,
+            usable[c] ? t[c].rate[top[c]] : 0);
     }
     int32_t prev[4] = { INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN };   /* B1L-0319 */
     for (unsigned tick = 0;; tick++) {
@@ -578,6 +592,7 @@ static void b2l_thermal_thread(void *, wait_result_t)
             if (c < 3 && hottest >= crit * 1000) m = hottest;
             uint32_t n = b2l_thr_step(lv[c], base[c], floor[c], m, prev[c], hi * 1000, lo * 1000, crit * 1000);
             if (c == 0) n = m >= crit * 1000 ? floor[c] : (m <= lo * 1000 ? base[c] : lv[c]);   /* B1L-0320: A55 at base, floor only at crit */
+            if (n == lv[c] && tick >= 20) n = b2l_boost_step(n, base[c], top[c], m, boost_on * 1000, boost_off * 1000);
             prev[c] = m;
             if (n != lv[c]) {
                 int e = b2l_acpm_send_rate(&b2l_thr_acpm, idx[c], t[c].rate[n]);

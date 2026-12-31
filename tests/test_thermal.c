@@ -25,14 +25,23 @@ int main(void)
 	CHECK(!b2l_tmu_reading_ok(0, 30000) && !b2l_tmu_reading_ok(0x1ff, 30000) && b2l_tmu_reading_ok(80, 50000), "ok");
 	/* governor: base 1, floor 6, hi 65 lo 60 crit 72 */
 	uint32_t lv = 1;
-	lv = b2l_thr_step(lv, 1, 6, 66000, 65000, 60000, 72000); CHECK(lv == 2, "hot step %u", lv);
-	lv = b2l_thr_step(lv, 1, 6, 63000, 65000, 60000, 72000); CHECK(lv == 2, "hold %u", lv);
-	lv = b2l_thr_step(lv, 1, 6, 59000, 65000, 60000, 72000); CHECK(lv == 1, "cool %u", lv);
-	lv = b2l_thr_step(lv, 1, 6, 50000, 65000, 60000, 72000); CHECK(lv == 1, "not past base %u", lv);
-	lv = b2l_thr_step(lv, 1, 6, 76000, 65000, 60000, 72000); CHECK(lv == 6, "crit %u", lv);
-	lv = b2l_thr_step(lv, 1, 6, 70000, 65000, 60000, 72000); CHECK(lv == 6, "floor hold %u", lv);
-	for (int i = 0; i < 10; i++) lv = b2l_thr_step(lv, 1, 6, 55000, 65000, 60000, 72000);
+	lv = b2l_thr_step(lv, 1, 6, 66000, 0, 65000, 60000, 72000); CHECK(lv == 2, "hot step %u", lv);
+	lv = b2l_thr_step(lv, 1, 6, 63000, 0, 65000, 60000, 72000); CHECK(lv == 2, "hold %u", lv);
+	lv = b2l_thr_step(lv, 1, 6, 59000, 0, 65000, 60000, 72000); CHECK(lv == 1, "cool %u", lv);
+	lv = b2l_thr_step(lv, 1, 6, 50000, 0, 65000, 60000, 72000); CHECK(lv == 1, "not past base %u", lv);
+	lv = b2l_thr_step(lv, 1, 6, 76000, 0, 65000, 60000, 72000); CHECK(lv == 6, "crit %u", lv);
+	lv = b2l_thr_step(lv, 1, 6, 70000, 0, 65000, 60000, 72000); CHECK(lv == 6, "floor hold %u", lv);
+	for (int i = 0; i < 10; i++) lv = b2l_thr_step(lv, 1, 6, 55000, 0, 65000, 60000, 72000);
 	CHECK(lv == 1, "back to base %u", lv);
+	/* boost: base 2, top 0, on 68, off 74 */
+	lv = b2l_boost_step(2, 2, 0, 60000, 68000, 74000); CHECK(lv == 0, "boost %u", lv);
+	lv = b2l_boost_step(0, 2, 0, 73000, 68000, 74000); CHECK(lv == 0, "boost kept %u", lv);
+	lv = b2l_boost_step(0, 2, 0, 74000, 68000, 74000); CHECK(lv == 2, "boost given back %u", lv);
+	lv = b2l_boost_step(2, 2, 0, 70000, 68000, 74000); CHECK(lv == 2, "not again yet %u", lv);
+	lv = b2l_boost_step(4, 2, 0, 60000, 68000, 74000); CHECK(lv == 4, "never while throttled %u", lv);
+	lv = b2l_boost_step(2, 2, 2, 60000, 68000, 74000); CHECK(lv == 2, "no boost level %u", lv);
+	/* with the throttle: while boosted at crit straight to the floor */
+	lv = b2l_thr_step(0, 2, 6, 96000, 90000, 83000, 80000, 95000); CHECK(lv == 6, "boosted at crit %u", lv);
 	printf("checks=%d fails=%d\n", checks, fails);
 	return fails != 0;
 }

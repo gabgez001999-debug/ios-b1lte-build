@@ -181,14 +181,14 @@ b2l_exec_glapp_inject(struct image_params *imgp, int pointer_size)
 	printf("B2L GLES APP: %s inserted (pid %d)\n", B2L_GLAPP_LIB, b2l_glapp_dyld_pid);
 	return 0;
 }
-/* Phone bridge (userspace/b2l-phone.m): b2l-phone-v4.dylib in MobilePhone.app (the original iOS Phone app), in
+/* Phone bridge (userspace/b2l-phone.m): b2l-phone-v5.dylib in MobilePhone.app (the original iOS Phone app), in
  * callservicesd (iOS's call service), InCallService (its call screen) and MobileSMS (the last two and MobilePhone wait for
  * ever for imagent, which b2l_exec_block_loops refuses; the library makes that wait end), by DYLD_INSERT_LIBRARIES; AMFI's dyld policy answers for this pid (b2l_amfi_constraint.h).
  * Kill switch: boot-arg b2l_phone_inject=0. */
 static const char *const b2l_phone_hosts[] = { "/MobilePhone.app/MobilePhone", "/PrivateFrameworks/TelephonyUtilities.framework/callservicesd",
 	"/Applications/InCallService.app/InCallService", "/MobileSMS.app/MobileSMS" };
 #define B2L_PHONE_HOSTS (sizeof(b2l_phone_hosts) / sizeof(b2l_phone_hosts[0]))
-#define B2L_PHONE_LIB "/usr/local/lib/b2l-phone-v4.dylib"
+#define B2L_PHONE_LIB "/usr/local/lib/b2l-phone-v5.dylib"
 int b2l_phone_dyld_pids[4] = { -1, -1, -1, -1 };      /* one for each host */
 _Static_assert(sizeof(b2l_phone_dyld_pids) / sizeof(int) == B2L_PHONE_HOSTS, "one pid for each host");
 static int

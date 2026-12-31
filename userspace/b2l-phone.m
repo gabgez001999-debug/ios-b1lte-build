@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// Phone bridge, stage 3: the original Phone app and the original call screen, over Wi-Fi, through the Fake Carrier server.
+// Phone bridge, stage 3: the original Phone app and the original call screen, over Wi-Fi, through the TelPhone server.
 //
 // One library, five processes (inserted by b2l_exec_graphics_diag.h):
 //   MobilePhone   - the green button, Recents and Contacts end in b2l_forward(): the number goes to SpringBoard.
@@ -34,6 +34,7 @@
 
 #define SERVER @"https://fake-carrier.stuttgart-vr1.workers.dev"
 #define SERVICE @"444"
+#define MAILBOX @"3311"       /* the server answers it like a person and plays the voicemails */
 #define DIAL_FILE @"/private/var/mobile/Library/b2l-phone-dial.txt"
 #define STATE_FILE @"/private/var/mobile/Library/Preferences/dev.b2l.phone.plist"
 #define GUARD_FILE "/private/var/mobile/Library/b2l-phone-starting-%s"
@@ -448,7 +449,7 @@ static id h_info(id self, SEL _cmd, NSInteger slot)
     if (slot != 1 || !atomic_load(&net_up)) return real;
     id info = real ? [real mutableCopy] : [[objc_getClass("STMutableTelephonySubscriptionInfo") alloc] init];
     NSDictionary *values = @{
-        @"SIMStatus": @"kCTSIMSupportSIMStatusReady", @"operatorName": @"Fake Carrier", @"identifier": @"dev.b2l.phone",
+        @"SIMStatus": @"kCTSIMSupportSIMStatusReady", @"operatorName": @"TelPhone", @"identifier": @"dev.b2l.phone",
         @"registrationStatus": @REGISTERED, @"cellularRegistrationStatus": @REGISTERED,
         @"signalStrengthBars": @4, @"maxSignalStrengthBars": @4, @"hiddenSIM": @NO, @"bootstrap": @NO,
     };
@@ -510,7 +511,7 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
 @implementation B2LCarrier {
     NSURLSession *_session;
     NSURLSessionWebSocketTask *_ws;
-    NSString *_pendingSMS, *_number /* 8 digits */, *_token /* this device's key for it */, *_lastSMS, *_callId, *_peer, *_typed;
+    NSString *_pendingSMS, *_pendingVoicemail, *_bannerDials /* a tap on the banner calls it */, *_number /* 8 digits */, *_token /* this device's key for it */, *_lastSMS, *_callId, *_peer, *_typed;
     NSDictionary *_early;
     BOOL _open, _active, _connecting;
     int _retry;
@@ -699,6 +700,12 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
     } else if ([type isEqual:@"message"]) {
         NSDictionary *msg = m[@"message"];
         if (![msg[@"kind"] isEqual:@"sms"]) return;     /* the "notification" repeats the SMS */
+        if ([msg[@"voicemail"] isKindOfClass:[NSDictionary class]]) {
+            NSString *n = [msg[@"voicemail"][@"from"] description], *text = [NSString stringWithFormat:@"Neue Nachricht von %@. Tippen zum Anhören (3311).", n];
+            if (_call == CALL_NONE) { [self banner:text from:@"Voicemail"]; _bannerDials = MAILBOX; }
+            else _pendingVoicemail = text;
+            return;
+        }
         if ([msg[@"text"] containsString:@"15 digit"]) { _lastSMS = msg[@"text"]; [self save]; }
         [self banner:msg[@"text"]];
     } else if ([type isEqual:@"call:incoming"]) {
@@ -720,7 +727,7 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
     if (_call != CALL_NONE && _call != CALL_OVER) return;
     NSString *no = [@[@"110", @"112", @"911", @"999", @"000"] containsObject:n] ? @"Kein Notruf möglich! Bitte ein anderes Telefon benutzen."
         : !_open ? @"Kein Netz – bitte WLAN einschalten." : nil;
-    if (no) { if (shown) tell("ended", END_FAILED); [self banner:no from:@"Fake Carrier"]; return; }
+    if (no) { if (shown) tell("ended", END_FAILED); [self banner:no from:@"TelPhone"]; return; }
     _serial++;
     _peer = n; _callId = nil; _typed = @""; _early = nil;
     _call = CALL_OUT;
@@ -915,7 +922,7 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
     atomic_store(&au.tone, TONE_NONE);
     atomic_store(&au.mic_on, false);
     if (path) { [self clock]; [self play:path]; } else audio_stop();
-    if (text) [self banner:text from:@"Fake Carrier"];
+    if (text) [self banner:text from:@"TelPhone"];
     [self after:path ? 4.5 : 0 call:^{ tell("ended", reason); [self close]; }];
 }
 
@@ -928,7 +935,10 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
     _call = CALL_NONE;
     NSString *sms = _pendingSMS;
     _pendingSMS = nil;
+    NSString *voicemail = _pendingVoicemail;
+    _pendingVoicemail = nil;
     if (sms) [self banner:sms];
+    else if (voicemail) { [self banner:voicemail from:@"Voicemail"]; _bannerDials = MAILBOX; }
 }
 
 /* the buttons of iOS's call screen, by way of callservicesd */
@@ -1000,10 +1010,11 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
     if (_call != CALL_NONE) { _pendingSMS = text; return; }     /* shown after the call */
     [self banner:text from:@"Nachricht von 444"];
 }
-- (void)hideBanner { _bannerWindow.hidden = YES; _bannerWindow = nil; }
+- (void)hideBanner { _bannerWindow.hidden = YES; _bannerWindow = nil; _bannerDials = nil; }
 
 - (void)banner:(NSString *)text from:(NSString *)title
 {
+    _bannerDials = nil;
     UIWindow *w = [self windowAt:2050];
     CGFloat width = UIScreen.mainScreen.bounds.size.width;
     w.frame = CGRectMake(10, 50, width - 20, 118);
@@ -1030,8 +1041,9 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
 }
 - (void)bannerTapped
 {
+    NSString *n = _active ? _bannerDials : SERVICE;
     [self hideBanner];
-    if (!_active && _call == CALL_NONE) [self dial:SERVICE shown:NO];
+    if (n && _call == CALL_NONE) [self dial:n shown:NO];
 }
 @end
 
@@ -1225,8 +1237,8 @@ static void csd_register(void)
         id old = ((id (*)(id, SEL, id))objc_msgSend)(manager, find, CELLULAR);
         plog(@"csd: cellular source before: %@", old);
         id source = ((id (*)(id, SEL, id, id, id))objc_msgSend)([objc_getClass("CXInProcessCallSource") alloc],
-            sel_registerName("initWithIdentifier:bundleIdentifier:fallbackLocalizedName:"), CELLULAR, @"com.apple.mobilephone", @"Fake Carrier");
-        id config = ((id (*)(id, SEL, id))objc_msgSend)([objc_getClass("CXProviderConfiguration") alloc], sel_registerName("initWithLocalizedName:"), @"Fake Carrier");
+            sel_registerName("initWithIdentifier:bundleIdentifier:fallbackLocalizedName:"), CELLULAR, @"com.apple.mobilephone", @"TelPhone");
+        id config = ((id (*)(id, SEL, id))objc_msgSend)([objc_getClass("CXProviderConfiguration") alloc], sel_registerName("initWithLocalizedName:"), @"TelPhone");
         NSDictionary *values = @{
             @"maximumCallGroups": @1, @"maximumCallsPerCallGroup": @1, @"supportsAudioOnly": @YES, @"supportsVideo": @NO,
             @"includesCallsInRecents": @YES, @"supportedHandleTypes": [NSSet setWithObjects:@1, @2, nil],

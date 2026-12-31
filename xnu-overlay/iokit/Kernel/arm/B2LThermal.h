@@ -79,4 +79,14 @@ static inline uint32_t b2l_thr_step(uint32_t lv, uint32_t base, uint32_t floor,
 	if (mc <= lo_mc && lv > base) return lv - 1;
 	return lv;
 }
+
+/*
+ * The boost: levels faster than base, up to `top`, only while the zone is cool. Taken from base at or below on_mc, given
+ * back at or above off_mc, so the heat limits above are reached no sooner than without it.
+ */
+static inline uint32_t b2l_boost_step(uint32_t lv, uint32_t base, uint32_t top, int32_t mc, int32_t on_mc, int32_t off_mc)
+{
+	if (lv < base) return mc >= off_mc ? base : lv;
+	return lv == base && top < base && mc <= on_mc ? top : lv;
+}
 #endif

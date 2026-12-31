@@ -43,8 +43,8 @@ jobs:
           set -euo pipefail
           # The overlay is the source of truth. Seven files have diverged from
           # the pinned XNU branch, including the userspace bootstrap, Mali
-          # frame-pacing hotfix and framebuffer batch wait. Sync it before
-          # applying late patches so patch 0114 lands on the current framebuffer.
+          # frame pacing (40 to 60 a second) and framebuffer batch wait. Sync it before
+          # applying the late patches.
           rsync -a --checksum project/xnu-overlay/ project/xnu/
           grep -q 'B2L INPUT GPIO: GPA0.3/4 EINT' project/xnu/iokit/Kernel/arm/B2LInput.cpp
           grep -q 'mali_spin_us' project/xnu/bsd/dev/b2l_mali_core.c

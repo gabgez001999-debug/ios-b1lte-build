@@ -58,7 +58,6 @@ enum {
 #define B2L_FB_NOTIFY_TYPES           8
 #define B2L_FB_NOTIFY_VSYNC           5
 #include "B2LFramePace.h"
-#define B2L_FB_VSYNC_US               16667
 /* Leave time for the rest of a 60 Hz frame; never stall backboardd for 100 ms. */
 #define B2L_FB_GPU_WAIT_MS             50
 #define B2L_FB_DOT_PITCH              522     /* S10+ panel; geometry still comes from GOP */
@@ -87,6 +86,7 @@ class AppleCLCD : public IOMobileFramebuffer {
 	IOWorkLoop         *fWorkLoop;
 	IOTimerEventSource *fVsync;
 	uint64_t            fVsyncCount;
+	uint64_t            fVsyncNext, fVsyncPeriod, fVsyncBegan;
 
 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
 
@@ -517,7 +517,10 @@ AppleCLCD::start(IOService *provider)
 		IOLog("B2L FB: no vsync timer\n");
 		return false;
 	}
-	fVsync->setTimeoutUS(B2L_FB_VSYNC_US);
+	nanoseconds_to_absolutetime(b2l_pace_ns(b2l_rate.step), &fVsyncPeriod);
+	fVsyncBegan = mach_absolute_time();
+	fVsyncNext = fVsyncBegan + fVsyncPeriod;
+	fVsync->wakeAtTime(fVsyncNext);
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
@@ -593,26 +596,40 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 {
 	AppleCLCD *fb = (AppleCLCD *)owner;
 	uint64_t now = mach_absolute_time();
-	uint64_t count = ++fb->fVsyncCount;
+	/* the count stays one of a 60 Hz display, whatever the rate of the ticks */
+	uint64_t count = b2l_fb_ns(now - fb->fVsyncBegan) * 60 / NSEC_PER_SEC;
+	if (count <= fb->fVsyncCount) {
+		count = fb->fVsyncCount + 1;
+	}
+	fb->fVsyncCount = count;
 	uint64_t values[6] = {
 		(uint32_t)count, (uint32_t)(count >> 32),
 		(uint32_t)now, (uint32_t)(now >> 32),
 		0, 0,
 	};
 
-	bool changed, ask = b2l_pace_tick(&b2l_rate, b2l_fb_ns(now), &changed);
-	static unsigned changes;
-	if (changed && changes++ < 60) {
-		b2l_diag_record("B2L FB: fixed rate now %u frames a second\n", b2l_rate.half ? 30 : 60);
+	if (b2l_pace_tick(&b2l_rate, b2l_fb_ns(now))) {
+		static unsigned changes;
+		nanoseconds_to_absolutetime(b2l_pace_ns(b2l_rate.step), &fb->fVsyncPeriod);
+		fb->fVsyncNext = now;
+		if (changes++ < 120) {
+			b2l_diag_record("B2L FB: fixed rate now %u frames a second\n", b2l_pace_rates[b2l_rate.step]);
+		}
 	}
 	IOLockLock(fb->fLock);
-	for (unsigned int i = 0; ask && i < fb->fClients->getCount(); i++) {
+	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
 		IOMobileFramebufferUserClient *client =
 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
 		client->notify(B2L_FB_NOTIFY_VSYNC, values, 6);
 	}
 	IOLockUnlock(fb->fLock);
-	sender->setTimeoutUS(B2L_FB_VSYNC_US);
+	/* absolute deadlines: a late tick does not delay the next ones */
+	uint64_t next = fb->fVsyncNext + fb->fVsyncPeriod;
+	if (next <= now) {
+		next += ((now - next) / fb->fVsyncPeriod + 1) * fb->fVsyncPeriod;
+	}
+	fb->fVsyncNext = next;
+	sender->wakeAtTime(next);
 }
 
 void

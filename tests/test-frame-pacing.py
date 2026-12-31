@@ -4,7 +4,7 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 fb = (root / "xnu-overlay/iokit/Kernel/arm/B2LFramebuffer.cpp").read_text()
-vsync = (root / "patches/0114-b2l-steady-vsync.patch").read_text()
+vsync = fb
 
 assert "#define B2L_FB_GPU_WAIT_MS             50" in fb
 assert "HakiosMaliDrawnBatch(ready, B2L_FB_LAYERS, B2L_FB_GPU_WAIT_MS)" in fb
@@ -13,8 +13,8 @@ assert "static uint32_t deferred;" in fb
 assert "(n & 63u) == 0" in fb
 
 # The panel mode itself is not programmed here: this checks the software
-# presentation clock is fixed at 60 Hz and does not accumulate timer drift.
-assert "16666667ull" in vsync
+# presentation clock runs on absolute deadlines (40 to 60 a second, B2LFramePace.h) and does not accumulate timer drift.
+assert "setTimeoutUS(" not in vsync
 assert "fVsyncNext + fb->fVsyncPeriod" in vsync
 assert "sender->wakeAtTime(next)" in vsync
 assert "fVsync->wakeAtTime(fVsyncNext)" in vsync
