@@ -16,6 +16,9 @@
 #include <math.h>
 #include <dlfcn.h>
 #include <mach-o/getsect.h>
+#include <errno.h>
+#include <unistd.h>
+#include <string.h>
 
 #define B2L_FORCE_WALLPAPER 0   /* B1L-0337: 1 puts the built-in picture back over the wallpaper windows */
 static const NSInteger kB2LTag = 0x42324c42;
@@ -914,6 +917,38 @@ static void b2l_prefs_init(void)
     b2l_cg_init_orig = method_setImplementation(m, (IMP)b2l_cg_init_safe);
     b2l_log(@"prefs hook installed");
 }
+#pragma mark - icons (v23)
+/* Two icons of the store made on 30 and 31 December are empty, and iOS never draws an icon again that it has stored. The
+ * store is put aside once (renamed, not deleted; a second rename onto it fails), before the icon service opens it. */
+#define B2L_ICONS "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/"
+#define B2L_ICON_STORE B2L_ICONS "com.apple.IconsCache/AC524191-3C64-3264-8E2B-4CC591996336"
+static void b2l_icons_again(void)
+{
+    if (access(B2L_ICONS "b2l-icons-before-v23", F_OK) == 0) return;
+    int e = rename(B2L_ICON_STORE, B2L_ICONS "b2l-icons-before-v23") ? errno : 0;
+    b2l_log([NSString stringWithFormat:@"icons: old store put aside: %s", e ? strerror(e) : "yes"]);
+}
+static void b2l_icons_count(void)
+{
+    @autoreleasepool {
+        NSString *dir = @B2L_ICON_STORE;
+        NSArray *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:NULL];
+        unsigned all = 0, empty = 0;
+        for (NSString *n in names) @autoreleasepool {
+            if (![n hasSuffix:@".isdata"]) continue;
+            NSData *d = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:n]];
+            const uint8_t *b = d.bytes;
+            if (d.length <= 48) continue;
+            all++;
+            size_t i = 48;
+            while (i < d.length && !b[i]) i++;
+            if (i < d.length) continue;
+            empty++;
+            b2l_log([NSString stringWithFormat:@"icons: empty: %@", n]);
+        }
+        b2l_log([NSString stringWithFormat:@"icons: %u stored, %u empty", all, empty]);
+    }
+}
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
     const char *me0 = getprogname();
@@ -932,6 +967,9 @@ __attribute__((constructor)) static void b2l_springboard_init(void)
         return;
     }
     b2l_log(@"b2l-springboard-v23 loaded");
+    b2l_icons_again();
+    for (int i = 0; i < 2; i++)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i ? 600 : 120) * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{ b2l_icons_count(); });
     hook_image_lookups();
     hook_module_caps();
     b2l_watchdogs_later();
