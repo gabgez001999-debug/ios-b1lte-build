@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v22.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v23.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -798,9 +798,82 @@ static void b2l_poster_hook(void)
     b2l_poster_orig = method_setImplementation(m, (IMP)b2l_poster_image_for_view);
     b2l_log(@"poster hook installed");
 }
+#pragma mark - photo wallpapers (v23)
+/* SBRendererService draws the wallpapers' snapshots. For a photo it first looks for the main colours (PhotoImaging's
+ * _PIParallaxColorAnalysisJob); that needs Core Image kernels compiled from source text, there is no Metal compiler on this
+ * port, and Core Image then reads through a null pointer (CIKernelReflection::consolidate): the service died every time and
+ * the wallpaper stayed black. Source text now gives no kernels instead of a crash, and when the colours cannot be found
+ * the job goes on with neutral ones: they only tint the clock, the photo itself is drawn as it is. */
+static char b2l_colors_key;
+static IMP b2l_prepare_orig, b2l_render_orig, b2l_complete_orig;
+static unsigned b2l_kernel_hits, b2l_color_hits;
+static id b2l_no_kernels(id self, SEL sel, NSString *text)
+{
+    (void)self; (void)sel;
+    if (b2l_kernel_hits++ < 12)
+        b2l_log([NSString stringWithFormat:@"core image: %lu characters of kernel source refused (%s)", (unsigned long)text.length, getprogname()]);
+    return @[];
+}
+static id b2l_no_hue(id self, SEL sel, id image)
+{
+    (void)self; (void)sel; (void)image;
+    return nil;
+}
+static id b2l_neutral_color(double r, double g, double b)
+{
+    static const char *const names[] = { "PFParallaxColorRGB", "PFParallaxColor" };
+    SEL init = sel_registerName("initWithRed:green:blue:");
+    for (int i = 0; i < 2; i++) {
+        Class c = objc_getClass(names[i]);
+        if (c && class_getInstanceMethod(c, init)) return ((id (*)(id, SEL, double, double, double))objc_msgSend)([c alloc], init, r, g, b);
+    }
+    return nil;
+}
+static BOOL b2l_color_prepare(id self, SEL sel, NSError *__autoreleasing *error)
+{
+    if (((BOOL (*)(id, SEL, NSError *__autoreleasing *))b2l_prepare_orig)(self, sel, error)) return YES;
+    if (error) *error = nil;
+    id light = b2l_neutral_color(0.62, 0.64, 0.68), dark = b2l_neutral_color(0.24, 0.26, 0.30);
+    ((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("setDominantColors:"), light && dark ? @[ light, dark ] : @[]);
+    ((void (*)(id, SEL, double))objc_msgSend)(self, sel_registerName("setMedianLuminance:"), 0.4);
+    objc_setAssociatedObject(self, &b2l_colors_key, @YES, OBJC_ASSOCIATION_RETAIN);
+    if (b2l_color_hits++ < 12) b2l_log([NSString stringWithFormat:@"wallpaper colours: neutral ones used (%s, colour class %@)", getprogname(), [light class]]);
+    return YES;
+}
+static BOOL b2l_color_render(id self, SEL sel, NSError *__autoreleasing *error)
+{
+    if (objc_getAssociatedObject(self, &b2l_colors_key)) return YES;
+    return ((BOOL (*)(id, SEL, NSError *__autoreleasing *))b2l_render_orig)(self, sel, error);
+}
+static BOOL b2l_color_complete(id self, SEL sel, NSError *__autoreleasing *error)
+{
+    if (objc_getAssociatedObject(self, &b2l_colors_key)) return YES;
+    return ((BOOL (*)(id, SEL, NSError *__autoreleasing *))b2l_complete_orig)(self, sel, error);
+}
+static void b2l_photo_wallpaper_hooks(void)
+{
+    static BOOL done;
+    if (done) return;
+    dlopen("/System/Library/PrivateFrameworks/PhotoImaging.framework/PhotoImaging", RTLD_NOW);
+    Class kernel = objc_getClass("CIKernel"), hue = objc_getClass("PIIPTHueChromaFilter"), job = objc_getClass("_PIParallaxColorAnalysisJob");
+    Method k = kernel ? class_getClassMethod(kernel, sel_registerName("kernelsWithString:")) : NULL;
+    Method h = hue ? class_getClassMethod(hue, sel_registerName("convertRGBImageToHueChroma:")) : NULL;
+    Method p = job ? class_getInstanceMethod(job, sel_registerName("prepare:")) : NULL;
+    Method r = job ? class_getInstanceMethod(job, sel_registerName("render:")) : NULL;
+    Method c = job ? class_getInstanceMethod(job, sel_registerName("complete:")) : NULL;
+    b2l_log([NSString stringWithFormat:@"photo wallpapers in %s: kernels %d hue %d prepare %d render %d complete %d", getprogname(), !!k, !!h, !!p, !!r, !!c]);
+    if (!k || !h || !p || !r || !c) return;
+    done = YES;
+    b2l_prepare_orig = method_setImplementation(p, (IMP)b2l_color_prepare);
+    b2l_render_orig = method_setImplementation(r, (IMP)b2l_color_render);
+    b2l_complete_orig = method_setImplementation(c, (IMP)b2l_color_complete);
+    method_setImplementation(h, (IMP)b2l_no_hue);
+    method_setImplementation(k, (IMP)b2l_no_kernels);
+}
 static void b2l_poster_init(void)
 {
-    b2l_log(@"b2l-springboard-v22 loaded in PosterBoard");
+    b2l_photo_wallpaper_hooks();
+    b2l_log(@"b2l-springboard-v23 loaded in PosterBoard");
     b2l_poster_hook();
     b2l_gpu_report_later();
     int secs[] = {1, 3, 8};
@@ -834,7 +907,7 @@ static id b2l_cg_init_safe(id self, SEL sel, CGImageRef image, NSInteger orienta
 }
 static void b2l_prefs_init(void)
 {
-    b2l_log(@"b2l-springboard-v22 loaded in Preferences");
+    b2l_log(@"b2l-springboard-v23 loaded in Preferences");
     b2l_gpu_report_later();
     Method m = class_getInstanceMethod([UIImage class], sel_registerName("initWithCGImage:imageOrientation:"));
     if (!m) { b2l_log(@"prefs hook: initWithCGImage:imageOrientation: missing"); return; }
@@ -844,6 +917,11 @@ static void b2l_prefs_init(void)
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
     const char *me0 = getprogname();
+    if (me0 && strcmp(me0, "SBRendererService") == 0) {
+        b2l_log(@"b2l-springboard-v23 loaded in SBRendererService");
+        b2l_photo_wallpaper_hooks();
+        return;
+    }
     if (me0 && strcmp(me0, "Preferences") == 0) {
         b2l_prefs_init();
         return;
@@ -853,7 +931,7 @@ __attribute__((constructor)) static void b2l_springboard_init(void)
         b2l_poster_init();
         return;
     }
-    b2l_log(@"b2l-springboard-v22 loaded");
+    b2l_log(@"b2l-springboard-v23 loaded");
     hook_image_lookups();
     hook_module_caps();
     b2l_watchdogs_later();

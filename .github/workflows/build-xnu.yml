@@ -70,7 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 project/scripts/build-springboard-dylib.py --output project/xnu/bsd/kern/b2l_springboard_payload.h
-          grep -q 'b2l-springboard-v22' project/xnu/bsd/kern/b2l_springboard_payload.h
+          grep -q 'b2l-springboard-v23' project/xnu/bsd/kern/b2l_springboard_payload.h
 
       - name: Build Phone bridge dylib (stage 2)
         run: |

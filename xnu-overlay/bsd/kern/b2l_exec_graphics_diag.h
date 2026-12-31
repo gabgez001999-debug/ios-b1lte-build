@@ -56,7 +56,7 @@ b2l_exec_render_env(struct image_params *imgp, int pointer_size)
 	return 0;
 }
 
-/* B1L-0026: b2l-springboard-v22.dylib in SpringBoard (blue placeholder behind
+/* B1L-0026: b2l-springboard-v23.dylib in SpringBoard (blue placeholder behind
  * the wallpaper windows; userspace/b2l-springboard.m), the way ios-a5xelte
  * herolte inserts libherosb. dyld honours DYLD_INSERT_LIBRARIES only when the
  * AMFI policy answers call 90 for this pid (b2l_amfi_constraint.h).
@@ -66,7 +66,10 @@ b2l_exec_render_env(struct image_params *imgp, int pointer_size)
 int b2l_pb_dyld_pid = -1;
 #define B2L_PF_PATH "/Applications/Preferences.app/Preferences"
 int b2l_pf_dyld_pid = -1;
-#define B2L_SB_LIB  "/usr/local/lib/b2l-springboard-v22.dylib"
+/* v23: the service that draws the wallpapers (its colour search crashed) */
+#define B2L_SR_PATH "/System/Library/PrivateFrameworks/PaperBoardUI.framework/XPCServices/SBRendererService.xpc/SBRendererService"
+int b2l_sr_dyld_pid = -1;
+#define B2L_SB_LIB  "/usr/local/lib/b2l-springboard-v23.dylib"
 int b2l_sb_dyld_pid = -1;
 int b2l_bb_dyld_pid = -1;      /* B1L-0031: backboardd given the EAGL bridge */
 #define B2L_BB_PATH "/usr/libexec/backboardd"
@@ -223,17 +226,19 @@ b2l_exec_sb_inject(struct image_params *imgp, int pointer_size)
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 	int poster = !strcmp(path, B2L_PB_PATH);
 	int prefs = !strcmp(path, B2L_PF_PATH);
-	if (strcmp(path, B2L_SB_PATH) && !poster && !prefs) return 0;
+	int renderer = !strcmp(path, B2L_SR_PATH);
+	if (strcmp(path, B2L_SB_PATH) && !poster && !prefs && !renderer) return 0;
 	vnode_t lib = NULLVP;
 	if (vnode_lookup(B2L_SB_LIB, 0, &lib, vfs_context_kernel())) return 0;
 	vnode_put(lib);
 	if (poster) b2l_pb_dyld_pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
 	else if (prefs) b2l_pf_dyld_pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
+	else if (renderer) b2l_sr_dyld_pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
 	else b2l_sb_dyld_pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
 	if (b2l_exec_env_has(imgp, "DYLD_INSERT_LIBRARIES=", sizeof("DYLD_INSERT_LIBRARIES=") - 1)) return 0;
 	/* Phone bridge: SpringBoard holds the connection and the sound (userspace/b2l-phone.m) */
 	PE_parse_boot_argn("b2l_phone_inject", &phone, sizeof(phone));
-	if (phone && !poster && !prefs) {
+	if (phone && !poster && !prefs && !renderer) {
 		lib = NULLVP;
 		if (!vnode_lookup(B2L_PHONE_LIB, 0, &lib, vfs_context_kernel())) { vnode_put(lib); setting = with_phone; }
 	}

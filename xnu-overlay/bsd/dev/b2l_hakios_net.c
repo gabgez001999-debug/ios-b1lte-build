@@ -35,6 +35,7 @@
 #include <sys/signalvar.h>
 #include <sys/hakios.net.h>
 #include <sys/sockio.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 extern void HakiosWLANStart(const char *interface, const uint8_t *address);  /* drivers/wifi/hakios.wlan.cpp */
@@ -179,6 +180,25 @@ count_frame(bool out, const uint8_t *frame, size_t length)
 		kinds_seen.icmp_in++;
 	}
 }
+
+/* sysctl net.b2l_wifi: what the driver and the interface have done, for the logs of userspace/b2l-phone.m */
+extern int b2l_wifi_stats(char *to, size_t size);
+static int
+b2l_wifi_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[512];
+	int n = b2l_wifi_stats(text, sizeof(text));
+
+	if (n < 0 || n >= (int)sizeof(text)) {
+		n = 0;
+	}
+	snprintf(text + n, sizeof(text) - (size_t)n, " | en0 dropped out %llu in %llu | dns %llu/%llu syn %llu/%llu arp %llu/%llu",
+	    net_ifs[0].count.dropped_out, net_ifs[0].count.dropped_in, kinds_seen.dns_out, kinds_seen.dns_in,
+	    kinds_seen.syn_out, kinds_seen.synack_in, kinds_seen.arp_out, kinds_seen.arp_in);
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_net, OID_AUTO, b2l_wifi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, b2l_wifi_sysctl, "A", "B2L Wi-Fi counters");
 
 static void
 trace_packet(mbuf_t packet, size_t length)

@@ -49,7 +49,7 @@ b2l_amfi_constraint_syscall(struct proc *process, int operation, user_addr_t arg
          * SpringBoard given b2l-springboard-v7.dylib gets DYLD_* allowed
          * (AT_PATH | PATH_VARS | FAILED_LIBRARY_INSERTION, as ios-a5xelte). */
         extern int b2l_sb_dyld_pid, b2l_bb_dyld_pid, b2l_app_dyld_pid;   /* B1L-0079: and the Clock app given M6a */
-        extern int b2l_glapp_dyld_pid, b2l_pb_dyld_pid, b2l_pf_dyld_pid;   /* B1L-0342: Geometry Dash given libb2l-gl-app.dylib */
+        extern int b2l_glapp_dyld_pid, b2l_pb_dyld_pid, b2l_pf_dyld_pid, b2l_sr_dyld_pid;   /* B1L-0342: Geometry Dash given libb2l-gl-app.dylib */
         extern int b2l_bt_dyld_pid, b2l_btd_dyld_pid;   /* Bluetooth: BlueTool and bluetoothd given b2l-bluetool-v3.dylib */
         extern int b2l_phone_dyld_pid, b2l_csd_dyld_pid;   /* Phone bridge: MobilePhone.app and callservicesd given b2l-phone-v3.dylib */
         struct { uint64_t in; uint64_t out; } dargs;
@@ -60,6 +60,7 @@ b2l_amfi_constraint_syscall(struct proc *process, int operation, user_addr_t arg
             (b2l_btd_dyld_pid < 0 || me != b2l_btd_dyld_pid) &&
             (b2l_pb_dyld_pid < 0 || me != b2l_pb_dyld_pid) &&
             (b2l_pf_dyld_pid < 0 || me != b2l_pf_dyld_pid) &&
+            (b2l_sr_dyld_pid < 0 || me != b2l_sr_dyld_pid) &&
             (b2l_glapp_dyld_pid < 0 || me != b2l_glapp_dyld_pid) &&
             (b2l_csd_dyld_pid < 0 || me != b2l_csd_dyld_pid) &&
             (b2l_phone_dyld_pid < 0 || me != b2l_phone_dyld_pid)) return ENOTSUP;

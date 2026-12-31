@@ -27,6 +27,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -603,6 +604,12 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
 
 - (void)keepAlive
 {
+    static int round;
+    if (round++ % 20 == 0) {        /* every 5 minutes */
+        char text[512] = "";
+        size_t size = sizeof(text) - 1;
+        if (!sysctlbyname("net.b2l_wifi", text, &size, NULL, 0)) plog(@"wifi: %s", text);
+    }
     NSURLSessionWebSocketTask *ws = _ws;
     if (!_open || !ws) return;
     __block BOOL answered = NO;

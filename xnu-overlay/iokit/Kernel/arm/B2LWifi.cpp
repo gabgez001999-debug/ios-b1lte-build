@@ -1325,7 +1325,8 @@ struct b2l_wifi_dongle {
 	volatile uint8_t *data;
 	uint64_t dataPa;
 	uint32_t h2dw, h2dr, rxOffset, rxLen, rxCount;
-	bool flowDone, flowReady, txBusy[32];
+	bool flowDone, flowReady, txBusy[32], rxPosted[256];
+	uint64_t txAt[32];           /* when the buffer was given to the chip */
 	int16_t flowStatus;
 	unsigned txNext;
 	/* EAPOL frames for the handshake (one waiting at a time), and the network joined */
@@ -1354,6 +1355,25 @@ struct b2l_wifi_dongle {
 
 /* build 179: what the RX path has done (the heartbeat after the keys) */
 static unsigned g_rxn, g_rxbad, g_repost;
+/* Websites that never opened (31 December): names asked 35 times without an answer while the router answered at once. A
+ * completion that fails its check used to keep its buffer for ever, a frame that found all 32 send buffers taken was thrown
+ * away, and a dead link stayed "up". These count what is now done about each. */
+static unsigned g_txn, g_txbad, g_txlate, g_txfull, g_txdrop, g_rejoins;
+static unsigned g_out_since_in;              /* frames sent to one station since one came back to us */
+static uint64_t g_in_at, g_rejoin_at;
+static uint64_t
+b2l_ms(uint64_t since)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
+	return ns / 1000000ull;
+}
+extern "C" int
+b2l_wifi_stats(char *to, size_t size)
+{
+	return snprintf(to, size, "rx %u bad %u | tx %u bad %u late %u full %u dropped %u | unanswered %u for %llu ms | rejoined %u",
+	    g_rxn, g_rxbad, g_txn, g_txbad, g_txlate, g_txfull, g_txdrop, g_out_since_in, g_in_at ? b2l_ms(g_in_at) : 0ull, g_rejoins);
+}
 
 
 static void
@@ -1890,6 +1910,7 @@ b2l_data_post_rx(b2l_wifi_dongle *d, unsigned i)
 	it[6] = (uint32_t)pa;
 	it[7] = (uint32_t)(pa >> 32);
 	FlushPoC_DcacheRegion((vm_offset_t)(d->data + B2L_DATA_RX_OFF + i * B2L_RX_BUF), B2L_RX_BUF);
+	d->rxPosted[i] = true;
 	b2l_wifi_ring_submit(d, BCMPCIE_RING_RXPOST, it);
 	g_repost++;
 }
@@ -1905,8 +1926,14 @@ b2l_data_send_locked(b2l_wifi_dongle *d, const uint8_t *frame, size_t length, mb
 	while (d->txBusy[i] && n++ < B2L_DATA_NTX) {
 		i = (i + 1) % B2L_DATA_NTX;
 	}
-	if (d->txBusy[i]) {
-		return -1;
+	if (d->txBusy[i]) {               /* all taken: one whose completion never came is taken back after a second */
+		for (n = 0; n < B2L_DATA_NTX && b2l_ms(d->txAt[i]) < 1000; n++) {
+			i = (i + 1) % B2L_DATA_NTX;
+		}
+		if (n == B2L_DATA_NTX) {
+			return -1;
+		}
+		g_txlate++;
 	}
 	d->txNext = (i + 1) % B2L_DATA_NTX;
 	uint8_t *buf = (uint8_t *)d->data + B2L_DATA_TX_OFF + i * B2L_DATA_BUF;
@@ -1928,6 +1955,11 @@ b2l_data_send_locked(b2l_wifi_dongle *d, const uint8_t *frame, size_t length, mb
 	it[9] = (uint32_t)(pa >> 32);
 	it[10] = (uint32_t)(length - 14) << 16;   /* metadata_buf_len 0, data_len */
 	d->txBusy[i] = true;
+	d->txAt[i] = mach_absolute_time();
+	g_txn++;
+	if (!(buf[0] & 1)) {
+		g_out_since_in++;
+	}
 	if (shown < 4) {
 		shown++;
 		b2l_diag_record("B2L WIFI TXP: wr=%u %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
@@ -1961,7 +1993,8 @@ b2l_data_poll(b2l_wifi_dongle *d, bool wait)
 			seen++;
 			b2l_diag_record("B2L WIFI TXC: ok=%d w0=%#x id=%#x w2=%#x w3=%#x\n", okT, it[0], it[1], it[2], it[3]);
 		}
-		if (okT && (uint8_t)it[0] == 0x10) {     /* MSG_TYPE_TX_STATUS */
+		g_txbad += !okT;
+		if ((uint8_t)it[0] == 0x10) {     /* MSG_TYPE_TX_STATUS; the buffer is free also when the check failed */
 			uint32_t id = it[1] - B2L_TX_ID0;
 			if (id < B2L_DATA_NTX) {
 				d->txBusy[id] = false;
@@ -1989,6 +2022,7 @@ b2l_data_poll(b2l_wifi_dongle *d, bool wait)
 				off = (uint16_t)d->rxOffset;
 			}
 			if (id < B2L_DATA_NRX) {
+				d->rxPosted[id] = false;
 				if ((int16_t)(it[2] & 0xffffu) == 0 && len >= 14 && (uint32_t)off + len <= B2L_RX_BUF) {
 					ready[n] = (uint16_t)id;
 					readyOff[n] = off;
@@ -1997,6 +2031,8 @@ b2l_data_poll(b2l_wifi_dongle *d, bool wait)
 					b2l_data_post_rx(d, id);
 				}
 			}
+		} else if (!okR && it[1] - B2L_RX_ID0 < B2L_DATA_NRX && d->rxPosted[it[1] - B2L_RX_ID0]) {
+			b2l_data_post_rx(d, it[1] - B2L_RX_ID0);     /* damaged: the frame is lost, its buffer is not */
 		}
 		g->rd = (uint16_t)((g->rd + 1) % g->max);
 		D_TCM32(d, g->ridx) = g->rd;
@@ -2005,6 +2041,10 @@ b2l_data_poll(b2l_wifi_dongle *d, bool wait)
 	for (unsigned k = 0; k < n; k++) {
 		uint8_t *f = (uint8_t *)d->data + B2L_DATA_RX_OFF + ready[k] * B2L_RX_BUF + readyOff[k];
 		FlushPoC_DcacheRegion((vm_offset_t)f, readyLen[k]);
+		if (memcmp(f, d->mac, 6) == 0) {
+			g_out_since_in = 0;
+			g_in_at = mach_absolute_time();
+		}
 		if (f[12] == 0x88 && f[13] == 0x8e) {              /* EAPOL: for the handshake, never the stack */
 			IOLockLock(g_data_lock);
 			if (d->wantEapol && !d->eapolHave && readyLen[k] - 14u <= sizeof(d->eapol)) {
@@ -2375,6 +2415,8 @@ b2l_sta_join(const struct hakios_sta_join *what)
 		b2l_diag_record("B2L WIFI JOIN: link kept from iOS's network stack (build 184 test)\n");
 	}
 	b2l_step("link up done, frames to the stack next", 0, 0);
+	g_out_since_in = 0;
+	g_in_at = mach_absolute_time();
 	d->joinedUp = true;
 	b2l_diag_record("B2L WIFI JOIN: joined, frames pass\n");
 	return 0;
@@ -2430,13 +2472,20 @@ b2l_link_transmit(mbuf_t packet, size_t length)
 		return false;
 	}
 	b2l_step("a frame from the stack, sending next", (int)length, 0);
-	IOLockLock(g_data_lock);
-	int i = b2l_data_send_locked(d, nullptr, length, packet);
-	IOLockUnlock(g_data_lock);
-	b2l_step("sent", i, 0);
-	if (i < 0) {
-		b2l_data_poll(d, true);       /* all TX buffers out: take back what is done, the stack retries */
+	int i = -1;
+	for (unsigned t = 0; t < 20; t++) {       /* the stack does not send a refused frame again: wait for a buffer, 20 ms at most */
+		IOLockLock(g_data_lock);
+		i = b2l_data_send_locked(d, nullptr, length, packet);
+		IOLockUnlock(g_data_lock);
+		if (i >= 0 || !d->flowReady || length < 14 || length > HAKIOS_NET_FRAME_MAX) {
+			break;
+		}
+		g_txfull += t == 0;
+		b2l_data_poll(d, true);
+		IOSleep(1);
 	}
+	b2l_step("sent", i, 0);
+	g_txdrop += i < 0;
 	return i >= 0;
 }
 
@@ -2727,6 +2776,18 @@ B2LWifi::runDongle(volatile uint8_t *cfg, volatile uint8_t *bar0, volatile uint8
 		}
 		/* build 163: frames, a network lost, a new group key */
 		b2l_data_poll(d, true);
+		/* Frames go out to the access point and nothing at all comes back, not even an answer to ARP: the link is dead
+		 * although the chip has not said so. Leave it; wifid joins again by itself. Once a minute at most. */
+		if (d->joinedUp && g_out_since_in >= 12 && b2l_ms(g_in_at) > 8000 && (!g_rejoin_at || b2l_ms(g_rejoin_at) > 60000)) {
+			char now[192];
+			b2l_wifi_stats(now, sizeof(now));
+			b2l_diag_record("B2L WIFI JOIN: nothing comes back, joining again: %s\n", now);
+			g_rejoins++;
+			g_rejoin_at = mach_absolute_time();
+			b2l_unjoin(d, true);
+			d->lost = false;
+			hakios_sta_lost(ECONNRESET);
+		}
 		if (d->lost) {
 			d->lost = false;
 			b2l_diag_record("B2L WIFI JOIN: the link went down\n");
