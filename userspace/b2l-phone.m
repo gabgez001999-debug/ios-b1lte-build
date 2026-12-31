@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // Phone bridge, stage 3: the original Phone app and the original call screen, over Wi-Fi, through the TelPhone server.
 //
-// One library, five processes (inserted by b2l_exec_graphics_diag.h):
+// One library, six processes (inserted by b2l_exec_graphics_diag.h):
 //   MobilePhone   - the green button, Recents and Contacts end in b2l_forward(): the number goes to SpringBoard.
 //   SpringBoard   - holds the connection to the server, so the phone rings on every screen; plays and records; shows signal
 //                   bars and the carrier's name while the server is reached, and none otherwise.
 //   callservicesd - iOS's call service. A call source named com.apple.coretelephony is added to it, the name real cellular
 //                   calls have: iOS then draws its own call screen (InCallService), rings and keeps the call list.
-//   InCallService - iOS's call screen. MobileSMS - Messages. Both only: no endless wait for imagent (absent_init).
+//   InCallService - iOS's call screen; only: no endless wait for imagent (absent_init).
+//   imagent       - iOS's message service. It loads its SMS service alone (iMessage and FaceTime would sign in to Apple for
+//                   ever) and takes the messages of 444 as received SMS: they are in Messages, with iOS's notification.
+//   MobileSMS     - Messages. It talks to imagent, or, when that does not run, is kept from waiting for it.
 // SpringBoard and callservicesd talk by Darwin notifications (tell/hear).
 // Audio: 16 kHz mono mu-law, 40 ms a frame, over the WebSocket. The microphone is read from /dev/hakios-mic.
 // This is not a telephone network: emergency numbers cannot be reached, and the phone says so.
@@ -38,6 +41,7 @@
 #define DIAL_FILE @"/private/var/mobile/Library/b2l-phone-dial.txt"
 #define STATE_FILE @"/private/var/mobile/Library/Preferences/dev.b2l.phone.plist"
 #define GUARD_FILE "/private/var/mobile/Library/b2l-phone-starting-%s"
+#define SMS_DIR @"/private/var/mobile/Library/b2l-phone-sms"     /* one file for each SMS, until imagent has stored it */
 #define DIAL_NOTE "dev.b2l.phone.dial"
 
 static void plog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
@@ -120,8 +124,8 @@ static void hear(const char *what, dispatch_queue_t queue, void (^then)(uint64_t
 
 #pragma mark - imagent and ringing, in the apps
 
-/* The kernel refuses to start imagent (iMessage; b2l_exec_block_loops). launchd still knows the service, so a message to it is
- * never answered, and InCallService, MobilePhone and MobileSMS stand still on their main thread: no call screen. A name that
+/* imagent once was not started at all, and still may not be (boot-arg b2l_imagent=0, guard_ok). launchd still knows the
+ * service, so a message to it is never answered, and InCallService, MobilePhone and MobileSMS stand still on their main thread: no call screen. A name that
  * launchd does not know ends such a connection at once, with an error these apps are made to handle.
  * void *: an init method consumes self and returns it owned, which ARC would get wrong here. */
 static void *(*o_mach)(void *, SEL, void *, NSUInteger);
@@ -511,6 +515,8 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
 @implementation B2LCarrier {
     NSURLSession *_session;
     NSURLSessionWebSocketTask *_ws;
+    uint64_t _smsName;          /* the SMS imagent has not answered for yet */
+    NSString *_smsText;
     NSString *_pendingSMS, *_pendingVoicemail, *_bannerDials /* a tap on the banner calls it */, *_number /* 8 digits */, *_token /* this device's key for it */, *_lastSMS, *_callId, *_peer, *_typed;
     NSDictionary *_early;
     BOOL _open, _active, _connecting;
@@ -545,6 +551,8 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
     dispatch_queue_t main = dispatch_get_main_queue();
     hear("start", main, ^(uint64_t v) { [weak dial:unpack(v) shown:YES]; });
     hear("shown", main, ^(uint64_t v) { [weak callShown:v != 0]; });
+    hear("smsshown", main, ^(uint64_t v) { [weak stored:v shown:YES]; });
+    hear("smsdone", main, ^(uint64_t v) { [weak stored:v shown:NO]; });
     hear("rings", main, ^(uint64_t v) { [weak iosRings:v != 0]; });
     hear("answer", main, ^(uint64_t v) { (void)v; [weak answered]; });
     hear("hangup", main, ^(uint64_t v) { (void)v; [weak hungUp]; });
@@ -1008,6 +1016,29 @@ typedef enum { END_REMOTE = 2, END_UNANSWERED = 3, END_FAILED = 1 } end_t;      
     if (![text isKindOfClass:[NSString class]]) return;
     plog(@"sms from 444");
     if (_call != CALL_NONE) { _pendingSMS = text; return; }     /* shown after the call */
+    [self store:text];
+}
+/* A real SMS: imagent takes it and says how that went; our own banner only when iOS shows none. */
+- (void)store:(NSString *)text
+{
+    uint64_t name = (uint64_t)(NSDate.date.timeIntervalSince1970 * 1000);
+    [NSFileManager.defaultManager createDirectoryAtPath:SMS_DIR withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *path = [SMS_DIR stringByAppendingFormat:@"/%llu.plist", name];
+    BOOL ok = [@{ @"from": SERVICE, @"text": text, @"date": NSDate.date } writeToFile:path atomically:YES];
+    _smsName = name;
+    _smsText = text;
+    if (ok) tell("sms", name);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (ok ? 12 : 0) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self stored:name shown:NO]; });
+}
+- (void)stored:(uint64_t)name shown:(BOOL)shown
+{
+    if (name != _smsName) return;
+    NSString *text = _smsText;
+    _smsName = 0;
+    _smsText = nil;
+    plog(@"sms: iOS shows it: %d", shown);
+    if (shown) return;
+    if (_call != CALL_NONE) { _pendingSMS = nil; return; }          /* during a call the text is on the screen already */
     [self banner:text from:@"Nachricht von 444"];
 }
 - (void)hideBanner { _bannerWindow.hidden = YES; _bannerWindow = nil; _bannerDials = nil; }
@@ -1336,6 +1367,114 @@ static void springboard_init(void)
     });
 }
 
+#pragma mark - imagent
+
+@interface NSObject (B2LNotificationCenter)     /* UNUserNotificationCenter's; declared so that ARC knows it as an init */
+- (instancetype)initWithBundleIdentifier:(NSString *)identifier;
+@end
+
+static BOOL sms_only(NSString *path) { return [path.lastPathComponent isEqual:@"SMS.imservice"]; }
+static IMP o_service;
+static void h_service(id self, SEL _cmd, NSBundle *bundle)
+{
+    BOOL ok = sms_only(bundle.bundlePath);
+    plog(@"imagent: %@ %s", bundle.bundlePath.lastPathComponent, ok ? "loaded" : "left out");
+    if (ok) ((void (*)(id, SEL, id))o_service)(self, _cmd, bundle);
+}
+
+static id shared(const char *cls)
+{
+    id c = objc_getClass(cls);
+    SEL s = sel_registerName("sharedInstance");
+    return [c respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(c, s) : nil;
+}
+
+/* The last message of the chat with this number: how to see that an SMS really was stored. */
+static NSString *im_last(NSString *from)
+{
+    id chat = ((id (*)(id, SEL, id, unsigned char))objc_msgSend)(shared("IMDChatRegistry"), sel_registerName("existingSMSChatForID:withChatStyle:"), from, 45 /* one person */);
+    SEL s = sel_registerName("lastMessage"), g = sel_registerName("guid");
+    id message = [chat respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(chat, s) : nil;
+    return [message respondsToSelector:g] ? ((id (*)(id, SEL))objc_msgSend)(message, g) : nil;
+}
+
+/* Is there a notification of Messages with this text? Asked after a moment, twice at most. */
+static void im_shown(NSString *text, uint64_t name, int tries)
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        @try {
+            Class c = objc_getClass("UNUserNotificationCenter");
+            SEL i = sel_registerName("initWithBundleIdentifier:");
+            id center = [c instancesRespondToSelector:i] ? [[c alloc] initWithBundleIdentifier:@"com.apple.MobileSMS"] : nil;
+            if (!center) { tell("smsdone", name); return; }
+            ((void (*)(id, SEL, id))objc_msgSend)(center, sel_registerName("getDeliveredNotificationsWithCompletionHandler:"), ^(NSArray *all) {
+                BOOL shown = NO;
+                for (id n in all) if ([[n valueForKeyPath:@"request.content.body"] isEqual:text]) shown = YES;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    (void)center;
+                    plog(@"imagent: %lu notifications of Messages, this one: %d", (unsigned long)all.count, shown);
+                    if (!shown && tries < 1) im_shown(text, name, tries + 1);
+                    else tell(shown ? "smsshown" : "smsdone", name);
+                });
+            });
+        } @catch (NSException *e) { plog(@"imagent: notifications: %@", e.reason); tell("smsdone", name); }
+    });
+}
+
+/* Everything waiting in SMS_DIR becomes a received SMS, in order, on imagent's main queue as iOS does it. */
+static void im_take(int tries)
+{
+    @try {
+        NSArray *files = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:SMS_DIR error:nil] sortedArrayUsingSelector:@selector(compare:)];
+        if (!files.count) return;
+        id session = ((id (*)(id, SEL, id))objc_msgSend)(shared("IMDAccountController"), sel_registerName("anySessionForServiceName:"), @"SMS");
+        id registry = shared("IMDChatRegistry");
+        SEL receive = sel_registerName("simulateMessageReceive:serviceName:groupID:handles:sender:date:associatedMessageType:associatedMessageGuid:");
+        if (!session || ![registry respondsToSelector:receive]) {
+            plog(@"imagent: not ready (session %d, registry %d)", session != nil, registry != nil);
+            if (tries < 30) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ im_take(tries + 1); });
+            return;
+        }
+        for (NSString *file in files) {
+            NSString *path = [SMS_DIR stringByAppendingPathComponent:file];
+            NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
+            [NSFileManager.defaultManager removeItemAtPath:path error:nil];        /* first: one that ends the process must not come again */
+            NSString *from = d[@"from"], *text = d[@"text"];
+            if (![from isKindOfClass:[NSString class]] || ![text isKindOfClass:[NSString class]]) continue;
+            NSString *before = im_last(from);
+            ((void (*)(id, SEL, id, id, id, id, id, id, long long, id))objc_msgSend)(registry, receive, text, @"SMS", nil, @[from], from, d[@"date"] ?: [NSDate date], 0, nil);
+            uint64_t name = strtoull(file.UTF8String, NULL, 10);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                NSString *after = im_last(from);
+                plog(@"imagent: SMS from %@ stored: %d", from, after && ![after isEqual:before]);
+            });
+            im_shown(text, name, 0);
+        }
+    } @catch (NSException *e) { plog(@"imagent: SMS: %@", e.reason); }
+}
+
+static void imagent_init(void)
+{
+    o_service = hook("IMDServiceController", "registerSessionClassWithBundle:", (IMP)h_service);
+    if (!o_service) _exit(0);          /* all services at once would sign in to Apple without end */
+    hear("sms", dispatch_get_main_queue(), ^(uint64_t v) { (void)v; im_take(0); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        plog(@"imagent: runs");
+        tell("imagent", 1);            /* the state lasts as long as this process */
+        im_take(0);
+    });
+}
+
+static BOOL imagent_runs(void)
+{
+    int token;
+    uint64_t state = 0;
+    if (notify_register_check("dev.b2l.phone.imagent", &token)) return NO;
+    notify_get_state(token, &state);
+    notify_cancel(token);
+    return state == 1;
+}
+
 __attribute__((constructor)) static void b2l_phone_init(void)
 {
     const char *me = getprogname();
@@ -1345,7 +1484,8 @@ __attribute__((constructor)) static void b2l_phone_init(void)
         absent_init();
         ring_init();
         dispatch_async(dispatch_get_main_queue(), ^{ ring_init(); });
-    } else if (me && !strcmp(me, "MobileSMS")) { plog(@"loaded in MobileSMS"); absent_init(); }
+    } else if (me && !strcmp(me, "MobileSMS")) { plog(@"loaded in MobileSMS, imagent %d", imagent_runs()); if (!imagent_runs()) absent_init(); }
+    else if (me && !strcmp(me, "imagent")) { plog(@"loaded in imagent"); if (guard_ok()) imagent_init(); else _exit(0); }
     else if (me && !strcmp(me, "SpringBoard")) springboard_init();
     else if (me && !strcmp(me, "callservicesd")) { plog(@"loaded in callservicesd"); if (guard_ok()) csd_init(); }
 }

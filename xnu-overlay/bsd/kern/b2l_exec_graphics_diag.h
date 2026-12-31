@@ -181,15 +181,15 @@ b2l_exec_glapp_inject(struct image_params *imgp, int pointer_size)
 	printf("B2L GLES APP: %s inserted (pid %d)\n", B2L_GLAPP_LIB, b2l_glapp_dyld_pid);
 	return 0;
 }
-/* Phone bridge (userspace/b2l-phone.m): b2l-phone-v5.dylib in MobilePhone.app (the original iOS Phone app), in
+/* Phone bridge (userspace/b2l-phone.m): b2l-phone-v6.dylib in MobilePhone.app (the original iOS Phone app), in
  * callservicesd (iOS's call service), InCallService (its call screen) and MobileSMS (the last two and MobilePhone wait for
- * ever for imagent, which b2l_exec_block_loops refuses; the library makes that wait end), by DYLD_INSERT_LIBRARIES; AMFI's dyld policy answers for this pid (b2l_amfi_constraint.h).
+ * ever for imagent where that does not run; the library makes that wait end) and imagent itself (SMS alone), by DYLD_INSERT_LIBRARIES; AMFI's dyld policy answers for this pid (b2l_amfi_constraint.h).
  * Kill switch: boot-arg b2l_phone_inject=0. */
 static const char *const b2l_phone_hosts[] = { "/MobilePhone.app/MobilePhone", "/PrivateFrameworks/TelephonyUtilities.framework/callservicesd",
-	"/Applications/InCallService.app/InCallService", "/MobileSMS.app/MobileSMS" };
+	"/Applications/InCallService.app/InCallService", "/MobileSMS.app/MobileSMS", "/IMCore.framework/imagent.app/imagent" };
 #define B2L_PHONE_HOSTS (sizeof(b2l_phone_hosts) / sizeof(b2l_phone_hosts[0]))
-#define B2L_PHONE_LIB "/usr/local/lib/b2l-phone-v5.dylib"
-int b2l_phone_dyld_pids[4] = { -1, -1, -1, -1 };      /* one for each host */
+#define B2L_PHONE_LIB "/usr/local/lib/b2l-phone-v6.dylib"
+int b2l_phone_dyld_pids[5] = { -1, -1, -1, -1, -1 };      /* one for each host */
 _Static_assert(sizeof(b2l_phone_dyld_pids) / sizeof(int) == B2L_PHONE_HOSTS, "one pid for each host");
 static int
 b2l_exec_phone_inject(struct image_params *imgp, int pointer_size)
@@ -275,11 +275,21 @@ b2l_exec_block_loops(struct image_params *imgp)
 	size_t pl = strlen(path);
 	{	/* B1L-0111: imagent (iMessage/FaceTime: re-registers with Apple for ever without a SIM or an account) and
 		 * dasd (the background-task scheduler: millions of corecrypto PAC traps a boot) -- neither draws anything.
-		 * Owner's decision. Kill switch: boot-arg b2l_block_daemons=0. */
-		static const char *const daemons[] = { "/imagent", "/usr/libexec/dasd" };
+		 * Owner's decision. Kill switch: boot-arg b2l_block_daemons=0.
+		 * Since then imagent runs with b2l-phone, which leaves it its SMS service alone; it is refused without that library.
+		 * boot-arg b2l_imagent=0 refuses it as before. */
+		static const char *const daemons[] = { "/usr/libexec/dasd", "/imagent" };
 		static unsigned told;
 		int block = 1;
 		PE_parse_boot_argn("b2l_block_daemons", &block, sizeof(block));
+		int phone = 1, im = 1;
+		PE_parse_boot_argn("b2l_phone_inject", &phone, sizeof(phone));
+		PE_parse_boot_argn("b2l_imagent", &im, sizeof(im));
+		vnode_t lib = NULLVP;
+		if (phone && im && pl >= 8 && !strcmp(path + pl - 8, "/imagent") && !vnode_lookup(B2L_PHONE_LIB, 0, &lib, vfs_context_kernel())) {
+			vnode_put(lib);
+			return 0;
+		}
 		for (unsigned i = 0; block && i < sizeof(daemons) / sizeof(daemons[0]); i++) {
 			size_t nl = strlen(daemons[i]);
 			if (pl >= nl && !strcmp(path + pl - nl, daemons[i])) {
