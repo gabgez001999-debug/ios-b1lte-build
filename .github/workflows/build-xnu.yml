@@ -70,6 +70,12 @@ jobs:
           python3 project/scripts/build-springboard-dylib.py --output project/xnu/bsd/kern/b2l_springboard_payload.h
           grep -q 'b2l-springboard-v22' project/xnu/bsd/kern/b2l_springboard_payload.h
 
+      - name: Build Phone bridge dylib (stage 1)
+        run: |
+          set -euo pipefail
+          python3 project/scripts/build-phone-dylib.py --output project/xnu/bsd/kern/b2l_phone_payload.h
+          grep -q 'b2l_phone_dylib' project/xnu/bsd/kern/b2l_phone_payload.h
+
       - name: Run focused B2L input regression tests
         run: |
           set -euo pipefail
