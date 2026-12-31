@@ -54,7 +54,7 @@ psay(const char *format, ...)
 	size_t len = sizeof(args) - 1;
 	(void)sysctlbyname("kern.bootargs", args, &len, NULL, 0);
 	bool all = strstr(args, "b2l_gpu_all=1") != NULL;
-	bool icons = strstr(args, "b2l_gpu_icons=1") != NULL;
+	bool icons = strstr(args, "b2l_gpu_icons=0") == NULL;
 	bool apps_disabled = strstr(args, "b2l_gpu_apps=0") != NULL;
 	if (!b2l_metal_process_allowed(me, all, icons, apps_disabled))
 		return nil;

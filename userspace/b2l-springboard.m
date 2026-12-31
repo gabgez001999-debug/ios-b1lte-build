@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v21.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
+// b2l-springboard-v22.dylib (v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -559,6 +559,7 @@ static void pkgview_hook(id self, SEL cmd, id desc)
         n++;
         b2l_log([NSString stringWithFormat:@"capackageview %@ %@", NSStringFromClass([self class]), d.length > 240 ? [d substringToIndex:240] : d]);
     }
+    if ([d containsString:@"Brightness"] || [d containsString:@"Volume"]) return;
     if (objc_getAssociatedObject(v, b2l_overlay_key)) { b2l_pkg_refresh(v); return; }
     UIImageView *iv = [[UIImageView alloc] initWithFrame:v.frame];
     iv.userInteractionEnabled = NO;
@@ -742,6 +743,18 @@ static void image_added(const struct mach_header *mh, intptr_t slide)
     b2l_extension_census();
 }
 
+static void b2l_gpu_report(void)
+{
+    void *h = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+    void *(*mk)(void) = h ? (void *(*)(void))dlsym(h, "MTLCreateSystemDefaultDevice") : NULL;
+    id dev = mk ? (__bridge_transfer id)mk() : nil;
+    b2l_log([NSString stringWithFormat:@"metal device in %s: %@", getprogname(), dev ? [dev description] : @"none"]);
+}
+static void b2l_gpu_report_later(void)
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ b2l_gpu_report(); });
+}
+
 static IMP b2l_poster_orig;
 static unsigned b2l_poster_hits;
 static UIImage *b2l_poster_cpu_image(UIView *view)
@@ -787,8 +800,9 @@ static void b2l_poster_hook(void)
 }
 static void b2l_poster_init(void)
 {
-    b2l_log(@"b2l-springboard-v21 loaded in PosterBoard");
+    b2l_log(@"b2l-springboard-v22 loaded in PosterBoard");
     b2l_poster_hook();
+    b2l_gpu_report_later();
     int secs[] = {1, 3, 8};
     for (int i = 0; i < 3; i++)
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)secs[i] * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ b2l_poster_hook(); });
@@ -820,7 +834,8 @@ static id b2l_cg_init_safe(id self, SEL sel, CGImageRef image, NSInteger orienta
 }
 static void b2l_prefs_init(void)
 {
-    b2l_log(@"b2l-springboard-v21 loaded in Preferences");
+    b2l_log(@"b2l-springboard-v22 loaded in Preferences");
+    b2l_gpu_report_later();
     Method m = class_getInstanceMethod([UIImage class], sel_registerName("initWithCGImage:imageOrientation:"));
     if (!m) { b2l_log(@"prefs hook: initWithCGImage:imageOrientation: missing"); return; }
     b2l_cg_init_orig = method_setImplementation(m, (IMP)b2l_cg_init_safe);
@@ -838,10 +853,11 @@ __attribute__((constructor)) static void b2l_springboard_init(void)
         b2l_poster_init();
         return;
     }
-    b2l_log(@"b2l-springboard-v21 loaded");
+    b2l_log(@"b2l-springboard-v22 loaded");
     hook_image_lookups();
     hook_module_caps();
     b2l_watchdogs_later();
+    b2l_gpu_report_later();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ b2l_wallpaper_probe(); });
     _dyld_register_func_for_add_image(image_added);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ look(); });
