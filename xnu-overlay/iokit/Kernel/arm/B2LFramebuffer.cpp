@@ -57,6 +57,8 @@ enum {
 #define B2L_FB_LAYERS                 4
 #define B2L_FB_NOTIFY_TYPES           8
 #define B2L_FB_NOTIFY_VSYNC           5
+#include "B2LFramePace.h"
+#define B2L_FB_VSYNC_US               16667
 /* Leave time for the rest of a 60 Hz frame; never stall backboardd for 100 ms. */
 #define B2L_FB_GPU_WAIT_MS             50
 #define B2L_FB_DOT_PITCH              522     /* S10+ panel; geometry still comes from GOP */
@@ -68,6 +70,15 @@ class IOMobileFramebuffer : public IOService {
 
 OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
 
+static struct b2l_pace b2l_rate;
+static uint64_t
+b2l_fb_ns(uint64_t t)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(t, &ns);
+	return ns;
+}
+
 class IOMobileFramebufferUserClient;
 
 class AppleCLCD : public IOMobileFramebuffer {
@@ -76,7 +87,6 @@ class AppleCLCD : public IOMobileFramebuffer {
 	IOWorkLoop         *fWorkLoop;
 	IOTimerEventSource *fVsync;
 	uint64_t            fVsyncCount;
-	uint64_t            fVsyncNext, fVsyncStep;   /* absolute time: the next tick, and the distance between two */
 
 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
 
@@ -499,22 +509,15 @@ AppleCLCD::start(IOService *provider)
 		OSSafeReleaseNULL(fWorkLoop);
 		return false;
 	}
+	uint32_t fps = 0;
+	PE_parse_boot_argn("b2l_fps", &fps, sizeof(fps));
+	b2l_pace_init(&b2l_rate, fps);
 	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
 	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
 		IOLog("B2L FB: no vsync timer\n");
 		return false;
 	}
-	/* Fixed frame rate: ticks at fixed points in time. Setting the timer again after each tick added every delay to
-	 * the next frame, so the rate stayed under 60 and wandered. Boot-arg b2l_fps=30 holds every second frame. */
-	uint32_t fps = 60;
-	PE_parse_boot_argn("b2l_fps", &fps, sizeof(fps));
-	if (fps != 30) {
-		fps = 60;
-	}
-	nanoseconds_to_absolutetime(1000000000ULL / fps, &fVsyncStep);
-	fVsyncNext = mach_absolute_time() + fVsyncStep;
-	fVsync->wakeAtTime(fVsyncNext);
-	IOLog("B2L FB: fixed frame clock, %u per second\n", fps);
+	fVsync->setTimeoutUS(B2L_FB_VSYNC_US);
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
@@ -589,7 +592,7 @@ void
 AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 {
 	AppleCLCD *fb = (AppleCLCD *)owner;
-	uint64_t now = fb->fVsyncNext;       /* the frame's own time, not the moment this thread got to run */
+	uint64_t now = mach_absolute_time();
 	uint64_t count = ++fb->fVsyncCount;
 	uint64_t values[6] = {
 		(uint32_t)count, (uint32_t)(count >> 32),
@@ -597,21 +600,19 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		0, 0,
 	};
 
+	bool changed, ask = b2l_pace_tick(&b2l_rate, b2l_fb_ns(now), &changed);
+	static unsigned changes;
+	if (changed && changes++ < 60) {
+		b2l_diag_record("B2L FB: fixed rate now %u frames a second\n", b2l_rate.half ? 30 : 60);
+	}
 	IOLockLock(fb->fLock);
-	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+	for (unsigned int i = 0; ask && i < fb->fClients->getCount(); i++) {
 		IOMobileFramebufferUserClient *client =
 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
 		client->notify(B2L_FB_NOTIFY_VSYNC, values, 6);
 	}
 	IOLockUnlock(fb->fLock);
-	uint64_t next = now + fb->fVsyncStep, real = mach_absolute_time();
-	if (next <= real) {     /* one or more frames late: go on at the next point of the same grid */
-		uint64_t missed = (real - next) / fb->fVsyncStep + 1;
-		next += missed * fb->fVsyncStep;
-		fb->fVsyncCount += missed;
-	}
-	fb->fVsyncNext = next;
-	sender->wakeAtTime(next);
+	sender->setTimeoutUS(B2L_FB_VSYNC_US);
 }
 
 void
@@ -709,6 +710,7 @@ AppleCLCD::swap(const uint8_t *rec)
 		}
 		return;
 	}
+	b2l_pace_frame(&b2l_rate, b2l_fb_ns(mach_absolute_time()));
 	int top = b2l_top_layer(mask, disabled, ids, B2L_FB_LAYERS);
 	bool covered = false;
 	B2LSurface *last = top >= 0 && !fScaled ? ready[top] : NULL;
