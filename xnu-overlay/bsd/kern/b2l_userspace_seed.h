@@ -270,7 +270,7 @@ static void b2l_userspace_before_init(void)
     {
         int ph=1;PE_parse_boot_argn("b2l_phone_inject",&ph,sizeof(ph));
         int e=ph?b2l_apps_directory("/usr/local/lib",ctx):0;
-        if(ph&&!e)e=b2l_apps_publish("/usr/local/lib/b2l-phone-v1.dylib","/usr/local/lib/.b2l-phone-v1.dylib",b2l_phone_dylib,sizeof(b2l_phone_dylib),0755,ctx);
+        if(ph&&!e)e=b2l_apps_publish("/usr/local/lib/b2l-phone-v2.dylib","/usr/local/lib/.b2l-phone-v2.dylib",b2l_phone_dylib,sizeof(b2l_phone_dylib),0755,ctx);
         printf("B2L PHONE: dylib publication error=%d\n",e);
     }
     b2l_cc_layout_reset(ctx);

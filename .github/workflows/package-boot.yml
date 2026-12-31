@@ -39,7 +39,7 @@ jobs:
           set -euo pipefail
           RUN_ID=""
           for attempt in $(seq 1 360); do
-            RUNS="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build-xnu.yml/runs?branch=beyond2lte-port&per_page=20")"
+            RUNS="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build-xnu.yml/runs?branch=$GITHUB_REF_NAME&per_page=20")"
             MATCH="$(jq -c --arg sha "$XNU_BUILD_SHA" '[.workflow_runs[] | select(.head_sha == $sha)] | first // empty' <<< "$RUNS")"
             if [[ -n "$MATCH" ]]; then
               RUN_ID="$(jq -r '.id' <<< "$MATCH")"

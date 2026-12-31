@@ -178,11 +178,11 @@ b2l_exec_glapp_inject(struct image_params *imgp, int pointer_size)
 	printf("B2L GLES APP: %s inserted (pid %d)\n", B2L_GLAPP_LIB, b2l_glapp_dyld_pid);
 	return 0;
 }
-/* Phone bridge, stage 1 (userspace/b2l-phone.m): b2l-phone-v1.dylib in MobilePhone.app (the original iOS
+/* Phone bridge, stage 1 (userspace/b2l-phone.m): b2l-phone-v2.dylib in MobilePhone.app (the original iOS
  * Phone app), by DYLD_INSERT_LIBRARIES; AMFI's dyld policy answers for this pid (b2l_amfi_constraint.h).
  * Kill switch: boot-arg b2l_phone_inject=0. */
 #define B2L_PHONE_HOST "/MobilePhone.app/MobilePhone"
-#define B2L_PHONE_LIB "/usr/local/lib/b2l-phone-v1.dylib"
+#define B2L_PHONE_LIB "/usr/local/lib/b2l-phone-v2.dylib"
 int b2l_phone_dyld_pid = -1;
 static int
 b2l_exec_phone_inject(struct image_params *imgp, int pointer_size)
@@ -211,8 +211,10 @@ b2l_exec_phone_inject(struct image_params *imgp, int pointer_size)
 static int
 b2l_exec_sb_inject(struct image_params *imgp, int pointer_size)
 {
-	static const char setting[] = "DYLD_INSERT_LIBRARIES=" B2L_SB_LIB;
-	int enabled = 1;
+	static const char alone[] = "DYLD_INSERT_LIBRARIES=" B2L_SB_LIB;
+	static const char with_phone[] = "DYLD_INSERT_LIBRARIES=" B2L_SB_LIB ":" B2L_PHONE_LIB;
+	const char *setting = alone;
+	int enabled = 1, phone = 1;
 	PE_parse_boot_argn("b2l_sb_inject", &enabled, sizeof(enabled));
 	if (!enabled || (pointer_size != 4 && pointer_size != 8)) return 0;
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
@@ -226,13 +228,19 @@ b2l_exec_sb_inject(struct image_params *imgp, int pointer_size)
 	else if (prefs) b2l_pf_dyld_pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
 	else b2l_sb_dyld_pid = proc_getpid(vfs_context_proc(imgp->ip_vfs_context));
 	if (b2l_exec_env_has(imgp, "DYLD_INSERT_LIBRARIES=", sizeof("DYLD_INSERT_LIBRARIES=") - 1)) return 0;
-	size_t len = sizeof(setting);
+	/* Phone bridge stage 2: SpringBoard holds the connection and the call screen (userspace/b2l-phone.m) */
+	PE_parse_boot_argn("b2l_phone_inject", &phone, sizeof(phone));
+	if (phone && !poster && !prefs) {
+		lib = NULLVP;
+		if (!vnode_lookup(B2L_PHONE_LIB, 0, &lib, vfs_context_kernel())) { vnode_put(lib); setting = with_phone; }
+	}
+	size_t len = strlen(setting) + 1;
 	if (imgp->ip_argspace < (int)(len + 3 * pointer_size) || imgp->ip_strspace < (int)len) return 0;
 	int error = exec_add_user_string(imgp, CAST_USER_ADDR_T(setting), UIO_SYSSPACE, TRUE);
 	if (error) return error;
 	imgp->ip_argspace -= pointer_size;
 	imgp->ip_envc++;
-	printf("B2L SB: %s inserted (pid %d)\n", B2L_SB_LIB, b2l_sb_dyld_pid);
+	printf("B2L SB: %s inserted (pid %d)\n", setting, b2l_sb_dyld_pid);
 	return 0;
 }
 

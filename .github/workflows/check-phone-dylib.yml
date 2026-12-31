@@ -1,0 +1,21 @@
+name: Check Phone bridge dylib (compile only)
+
+on:
+  push:
+    branches: [phone-bridge]
+    paths: ["userspace/b2l-phone.m", "scripts/build-phone-dylib.py", ".github/workflows/check-phone-dylib.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - run: |
+          sudo xcode-select --switch /Applications/Xcode_26.5.app/Contents/Developer
+          python3 scripts/build-phone-dylib.py --output /tmp/payload.h
+          ls -l /tmp/payload.h
